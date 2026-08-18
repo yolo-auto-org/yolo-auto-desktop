@@ -38,6 +38,13 @@ Open Settings in the app and enter an OpenAI-compatible endpoint:
 - Model: defaults to `qwen3.6-35b-a3b`
 - Default thinking level (`none`, `low`, `medium`, `high`, `xhigh`)
 
+Yolo-Auto provider guides:
+
+- [OpenAI-compatible API documentation](https://yolo-auto.com/docs)
+- [Pi coding agent API setup](https://yolo-auto.com/pi-coding-agent-api)
+- [Qwen API free tier and pricing](https://yolo-auto.com/qwen-api)
+- [Flat-rate API plans](https://yolo-auto.com/pricing)
+
 You can also seed settings with environment variables:
 
 ```bash
