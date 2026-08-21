@@ -5,7 +5,24 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { getAppIcon } = require('./app-icon');
 const { shouldAskCommandApproval, shouldBlockShellWriteCommand } = require('./command-guardrails');
-const { normalizeCompactionSettings, normalizeMaxConcurrency, normalizeModelId } = require('./settings');
+const { CheckpointStore } = require('./checkpoints');
+const { computeFileChange, capHunksForDisplay, looksBinary } = require('./diff');
+const { discoverMcpServers, toRendererServer } = require('./mcp-discovery');
+const { McpClient } = require('./mcp-client');
+const { listResources, listPrompts } = require('./mcp-extras');
+const { buildWorkspaceTree } = require('./workspace-tree');
+const { isRepo, gitStatus, gitDiffStat, gitLog, getCurrentBranch, commitFiles } = require('./git-ops');
+const { ChangeSetTracker } = require('./changesets');
+const { QuotaManager, installQuotaFetchGate, normalizeQuotaSettings } = require('./quota');
+const { loadCustomCommands, expandCommand } = require('./custom-commands');
+const { buildSymbolIndex, searchSymbols } = require('./symbols');
+const { searchCode, readSection, findAndRead } = require('./combo-tools');
+const { PlanStore } = require('./plans');
+const { resolveModelCapabilities } = require('./model-catalog');
+const { captureScreenshot } = require('./capture');
+const { SUPPORTED_IMAGE_MIMES, MAX_IMAGES, MAX_IMAGE_BYTES } = require('./vision-content');
+const { normalizeCompactionSettings, normalizeMaxConcurrency, normalizeModelId, normalizeMcpSettings, normalizeEditReviewMode, normalizeContextManagement, normalizeSharpMode, normalizeSmartContext } = require('./settings');
+const { contextWindowForPreset } = require('./settings');
 const { metricsFromAgentSession, metricsFromSessionFile, formatSessionMetrics } = require('./session-metrics');
 
 const PI_PROVIDER = 'yolo-openai-compatible';
@@ -30,17 +47,56 @@ const GOAL_EXTENSION_TOOL_NAMES = Object.freeze([
 ]);
 const TOOL_TEXT_LIMIT = 50_000;
 const WEB_MAX_RESPONSE_BYTES = 8_000_000;
+const MENTION_MAX_FILES = 8;
+const MENTION_MAX_FILE_CHARS = 32_000;
+const MENTION_MAX_TOTAL_CHARS = 96_000;
+const MENTION_MAX_FILE_BYTES = 256 * 1024;
+const ATTACHED_FILES_OPEN = '\n\n<attached-files>';
+const ATTACHED_FILES_CLOSE = '</attached-files>';
 const EMPTY_RESPONSE_RETRY_PROMPT = 'The previous turn produced no user-visible answer. Continue from the current state and produce the visible answer now. Do not restart from scratch.';
 const MODEL_COMPATIBILITY_PRESETS = new Set(['openai', 'local-basic']);
+// Command namespaces owned by built-in handlers; custom commands never
+// shadow these.
+const BUILTIN_COMMAND_PREFIXES = Object.freeze([
+  'skill', 'goal', 'goals', 'sisyphus', 'compact', 'session', 'tools',
+  'loop-police', 'stop', 'reset', 'debug'
+]);
 
 class PiSdkSessionManager {
-  constructor({ userDataDir, agentDir, getSettings, getDefaultWorkspaceRoot, emit, requestCommandApproval, log }) {
+  constructor({ userDataDir, agentDir, getSettings, getDefaultWorkspaceRoot, emit, requestCommandApproval, requestGitCommitApproval, log, appVersion = '' }) {
     this.userDataDir = userDataDir;
     this.agentDir = agentDir;
     this.sessionDir = path.join(userDataDir, 'pi-sessions');
+    this.checkpoints = new CheckpointStore(path.join(userDataDir, 'checkpoints'));
+    this.mcpClients = new Map();
+    this.mcpDiscoveryCache = null;
+    this.appVersion = String(appVersion || '');
+    this.skillUsagePath = path.join(userDataDir, 'skill-usage.json');
+    this.skillUsage = null;
+    this.pendingEditReviews = new Map();
+    this.requestGitCommitApproval = typeof requestGitCommitApproval === 'function' ? requestGitCommitApproval : async () => false;
+    this.changesets = new ChangeSetTracker();
+    this.checkpointRunIds = new Map();
+    this.customCommandsCache = null;
+    this.symbolIndexCache = null;
+    this.plans = new PlanStore();
+    this.pendingPlanApprovals = new Map();
+    this.usageHoursPath = path.join(userDataDir, 'usage-hours.json');
+    this.usageHoursCache = null;
+    this.recentTurnTokens = [];
     this.getSettings = getSettings;
     this.getDefaultWorkspaceRoot = getDefaultWorkspaceRoot;
     this.emit = emit || (() => {});
+    this.quota = new QuotaManager({
+      getSettings: () => this.getSettings?.() || {},
+      log: (...args) => this.log(...args),
+      onChange: (snapshot) => this.emit({ type: 'quota:snapshot', quota: snapshot })
+    });
+    // Gate every chat-completions call to the configured endpoint (sessions
+    // and subagents share one project key, so they share one unit budget).
+    installQuotaFetchGate(this.quota, {
+      resolveBaseUrl: () => String(this.getSettings?.()?.apiBaseUrl || '').trim()
+    });
     this.requestCommandApproval = typeof requestCommandApproval === 'function' ? requestCommandApproval : async () => false;
     this.log = typeof log === 'function' ? log : () => {};
     this.sdkPromise = null;
@@ -108,15 +164,17 @@ class PiSdkSessionManager {
     return this.findRuntime(summary?.id) || this.active;
   }
 
-  async createSession({ workspaceRoot, thinkingLevel } = {}) {
+  async createSession({ workspaceRoot, thinkingLevel, select = true, isSubagent = false } = {}) {
     const sdk = await this.sdk();
     const cwd = workspaceRoot || this.getDefaultWorkspaceRoot() || process.cwd();
     await fs.mkdir(cwd, { recursive: true }).catch(() => {});
+    this.maybeFetchQuotaUsage();
     const piSessionManager = sdk.SessionManager.create(cwd, this.sessionDir);
     const summary = await this.activatePiSessionManager(piSessionManager, {
       reason: 'new',
       thinkingLevel: toPiThinkingLevel(thinkingLevel, this.getSettings()?.thinkingLevel),
-      select: true
+      select,
+      isSubagent
     });
     this.emitSessionsChanged();
     return summary;
@@ -289,13 +347,15 @@ class PiSdkSessionManager {
 
   skillToSummary(skill, settings = this.getSettings() || {}) {
     const sourceInfo = skill.sourceInfo || {};
+    const usage = this.loadSkillUsage()[skill.name || ''];
     return {
       name: skill.name || 'skill',
       description: skill.description || '',
       location: skill.filePath || skill.location || '',
       source: sourceInfo.scope || sourceInfo.origin || sourceInfo.source || sourceInfo.type || 'skill',
       enabled: isSkillEnabled(skill, settings),
-      disableModelInvocation: !!skill.disableModelInvocation
+      disableModelInvocation: !!skill.disableModelInvocation,
+      ...(usage && Number(usage.count) > 0 ? { usageCount: Number(usage.count) || 0, lastUsedAt: usage.lastUsedAt || '' } : {})
     };
   }
 
@@ -321,8 +381,10 @@ class PiSdkSessionManager {
     return this.createSession({ workspaceRoot, thinkingLevel: this.getSettings()?.thinkingLevel });
   }
 
-  async run(id, text) {
-    const active = await this.requireActive(id);
+  async run(id, text, options = {}) {
+    // Internal (subagent) runs must not steal the active-session selection
+    // from the parent the user is watching.
+    const active = await this.requireActive(id, { select: options.internal !== true });
     if (active.session.isStreaming || active.runInProgress) {
       if (isStopCommandText(text)) {
         await this.cancel(id);
@@ -331,10 +393,14 @@ class PiSdkSessionManager {
       throw new Error('Agent is already running. Use steer or follow-up while it works.');
     }
 
-    if (!this.canStartRun(active.id)) {
+    if (!options.internal && !this.canStartRun(active.id)) {
       const concurrency = this.getConcurrencyState();
       throw new Error(`Max concurrent sessions reached (${concurrency.runningCount}/${concurrency.maxConcurrency}). Terminate a running session from Session Management, or wait for one to finish.`);
     }
+
+    // Composer image attachments: vision models see them inline; text-only
+    // models get the file saved into the workspace instead.
+    const imagePrep = await this.preparePromptImages(options.images, active);
 
     active.runInProgress = true;
     active.initialPromptText = '';
@@ -345,6 +411,10 @@ class PiSdkSessionManager {
       const localCommand = await this.tryRunLocalCommand(active, text);
       if (localCommand) return localCommand;
 
+      // User-defined /commands from the home base expand into full prompts.
+      const customExpanded = await this.expandCustomCommand(String(text || ''));
+      const promptSource = customExpanded || String(text || '');
+
       active.initialPromptText = String(text || '').trim();
       active.initialUserSeen = false;
       active.currentAssistantText = '';
@@ -354,6 +424,10 @@ class PiSdkSessionManager {
       active.suppressedUserTexts = new Set();
       active.cancelRequested = false;
       active.emptyResponseRetried = false;
+      active.currentRunCheckpointId = null;
+      active.editReviewAcceptAll = false;
+      active.changeRunId = `run-${randomUUID()}`;
+      this.changesets.beginRun(active.changeRunId, shortStatusValue(active.initialPromptText, 80) || 'Agent run');
       active.toolCalls.clear();
       active.cancelledToolCallIds.clear();
       active.failedToolCallIds.clear();
@@ -361,7 +435,23 @@ class PiSdkSessionManager {
 
       this.emit({ type: 'status', message: `Thinking (${displayPiThinkingLevel(active.session.thinkingLevel)})…`, sessionId: active.id });
 
-      await active.session.prompt(active.initialPromptText, { source: 'interactive' });
+      let promptText = customExpanded
+        ? customExpanded
+        : await this.expandPromptMentions(active, active.initialPromptText);
+      if (imagePrep.notes.length > 0) {
+        promptText = `${promptText}\n\n${imagePrep.notes.join('\n')}`;
+      }
+      // Agent/Plan modes prepend their operating contract to the prompt.
+      active.agentMode = ['agent', 'plan'].includes(options.mode) ? options.mode : 'chat';
+      const modePrompt = this.MODE_PROMPTS[active.agentMode];
+      if (modePrompt) {
+        promptText = `${modePrompt}\n\n=== USER REQUEST ===\n${promptText}`;
+      }
+      if (promptText !== active.initialPromptText) active.suppressedUserTexts.add(promptText);
+      await active.session.prompt(promptText, {
+        source: 'interactive',
+        ...(imagePrep.parts.length > 0 ? { images: imagePrep.parts } : {})
+      });
       let content = getActiveLastAssistantText(active);
 
       if (shouldRetryEmptyResponse(active, content)) {
@@ -395,6 +485,19 @@ class PiSdkSessionManager {
       active.initialPromptText = '';
       active.initialUserSeen = false;
       this.emitSessionsChanged();
+      // Smart context + usage insights feed on real per-turn totals.
+      try {
+        const stats = active.session?.getSessionStats?.();
+        const turnTotal = Number(stats?.tokens?.total) || 0;
+        if (turnTotal > 0) {
+          this.recentTurnTokens.push(turnTotal);
+          if (this.recentTurnTokens.length > 20) this.recentTurnTokens.shift();
+          this.recordUsageHour(turnTotal);
+        }
+      } catch {}
+      this.checkpoints.pruneSession(active.id).catch((error) => {
+        this.log('warn', 'checkpoints:prune-failed', { sessionId: active.id, error: error?.message || String(error) });
+      });
     }
   }
 
@@ -535,6 +638,8 @@ class PiSdkSessionManager {
     const active = await this.requireActive(id, { select: false });
     active.cancelRequested = true;
     const queued = active.session.clearQueue();
+    this.rejectPendingEditReviews(active.id, 'cancelled');
+    this.rejectPendingPlanApprovals(active.id, 'revise');
     this.emitPendingToolCancellations(active);
     this.setRuntimeStatus(active, 'cancelling', 'Cancelling…');
     this.emit({ type: 'status', message: 'Cancelled', sessionId: active.id });
@@ -611,11 +716,19 @@ class PiSdkSessionManager {
 
     const runtime = this.findRuntime(info.id);
     if (runtime) {
-      if (runtime.session.isStreaming || runtime.runInProgress) throw new Error('Cancel the running session before deleting it.');
+      // Same cancellation path as chat:cancel, so a running session can be removed directly.
+      if (runtime.session.isStreaming || runtime.runInProgress) await this.cancel(info.id);
       this.disposeRuntime(runtime);
     }
 
-    await fs.unlink(info.path).catch((error) => {
+    // getSessionInfo also resolves raw file paths, so never unlink outside sessionDir.
+    const sessionFile = path.resolve(String(info.path || ''));
+    const storageRoot = path.resolve(this.sessionDir);
+    if (!sessionFile.startsWith(`${storageRoot}${path.sep}`)) {
+      throw new Error('Refusing to delete a file outside the sessions storage.');
+    }
+
+    await fs.unlink(sessionFile).catch((error) => {
       if (error?.code !== 'ENOENT') throw error;
     });
     this.sessionIndex.delete(info.id);
@@ -630,7 +743,7 @@ class PiSdkSessionManager {
     return info?.cwd || this.getDefaultWorkspaceRoot() || '';
   }
 
-  async activatePiSessionManager(piSessionManager, { reason = 'startup', thinkingLevel, select = true, previousSessionFile: explicitPreviousSessionFile } = {}) {
+  async activatePiSessionManager(piSessionManager, { reason = 'startup', thinkingLevel, select = true, previousSessionFile: explicitPreviousSessionFile, isSubagent = false } = {}) {
     const existing = this.findRuntime(typeof piSessionManager.getSessionId === 'function' ? piSessionManager.getSessionId() : '');
     if (existing) {
       if (select) this.setSelectedRuntime(existing);
@@ -646,7 +759,8 @@ class PiSdkSessionManager {
       reason,
       previousSessionFile,
       thinkingLevel,
-      runtimeRef
+      runtimeRef,
+      isSubagent
     });
 
     const active = {
@@ -654,6 +768,9 @@ class PiSdkSessionManager {
       id: session.sessionId,
       cwd,
       sessionFile: session.sessionFile,
+      isSubagent,
+      parentSessionId: '',
+      activeSubagents: 0,
       unsubscribe: null,
       currentAssistantText: '',
       currentAssistantThinkingText: '',
@@ -696,7 +813,7 @@ class PiSdkSessionManager {
     return this.runtimeSummary(active);
   }
 
-  async createAgentSessionForManager(piSessionManager, { cwd, reason, previousSessionFile, thinkingLevel, runtimeRef }) {
+  async createAgentSessionForManager(piSessionManager, { cwd, reason, previousSessionFile, thinkingLevel, runtimeRef, isSubagent = false }) {
     const sdk = await this.sdk();
     const settings = this.getSettings() || {};
     const apiBaseUrl = String(settings.apiBaseUrl || DEFAULT_BASE_URL).trim() || DEFAULT_BASE_URL;
@@ -718,7 +835,7 @@ class PiSdkSessionManager {
       apiKey: apiKey || '$OPENAI_API_KEY',
       authHeader: true,
       api: 'openai-completions',
-      models: [makeProviderModel(modelId, compatibilityPreset)]
+      models: [makeProviderModel(modelId, compatibilityPreset, settings.contextManagement)]
     });
 
     const model = modelRegistry.find(PI_PROVIDER, modelId);
@@ -732,7 +849,7 @@ class PiSdkSessionManager {
       sessionDir: this.sessionDir,
       steeringMode: 'one-at-a-time',
       followUpMode: 'one-at-a-time',
-      compaction,
+      compaction: this.applySmartReserve(compaction, modelId),
       retry: {
         enabled: true,
         maxRetries: 4,
@@ -761,9 +878,14 @@ class PiSdkSessionManager {
     });
     await resourceLoader.reload();
 
-    const customTools = (await this.createCustomTools(cwd, settingsManager, runtimeRef))
+    const customTools = (await this.createCustomTools(cwd, settingsManager, runtimeRef, { isSubagent }))
       .filter((tool) => isAgentToolEnabled(tool?.name, settings));
-    const toolNames = allowedToolNamesForSettings(settings);
+    // The `tools` allow-list gates the registry, so enabled MCP tools must be
+    // added by name (same treatment the goal extension's tools get).
+    const mcpToolNames = customTools
+      .map((tool) => String(tool?.name || ''))
+      .filter((name) => name.startsWith('mcp__'));
+    const toolNames = [...new Set([...allowedToolNamesForSettings(settings), ...mcpToolNames])];
     return sdk.createAgentSession({
       cwd,
       agentDir: this.agentDir,
@@ -782,6 +904,83 @@ class PiSdkSessionManager {
         previousSessionFile
       }
     });
+  }
+
+  // ---- Smart context management ----
+  // The configured reserve is a floor; when recent turns are heavy, the
+  // effective reserve grows (avg of the last 5 turns × 2) so compaction
+  // fires early enough that a big turn never gets clipped.
+  applySmartReserve(compaction, modelId) {
+    if (normalizeSmartContext(this.getSettings()?.smartContext) === false) return compaction;
+    if (this.recentTurnTokens.length === 0) return compaction;
+
+    const overrides = normalizeContextManagement(this.getSettings()?.contextManagement || {});
+    const window = overrides.preset === 'custom' && overrides.contextWindow
+      ? overrides.contextWindow
+      : (contextWindowForPreset(overrides.preset) || resolveModelCapabilities(modelId).contextWindow);
+
+    const avg = this.recentTurnTokens.slice(-5).reduce((sum, value) => sum + value, 0) / this.recentTurnTokens.length;
+    const smartReserve = Math.ceil((avg * 2) / 1000) * 1000;
+    const capped = Math.min(Math.floor(window * 0.6), Math.max(compaction.reserveTokens, smartReserve));
+    if (capped <= compaction.reserveTokens) return compaction;
+
+    this.log('info', 'context:smart-reserve', {
+      configured: compaction.reserveTokens,
+      effective: capped,
+      avgTurn: Math.round(avg),
+      turns: this.recentTurnTokens.length
+    });
+    return { ...compaction, reserveTokens: capped };
+  }
+
+  // ---- Peak usage hours ----
+  // Lightweight local telemetry: tokens + runs bucketed by local hour, so
+  // the Settings pane can show when this machine actually uses the agent.
+  loadUsageHours() {
+    if (this.usageHoursCache) return this.usageHoursCache;
+    try {
+      const parsed = JSON.parse(fssync.readFileSync(this.usageHoursPath, 'utf8'));
+      this.usageHoursCache = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      this.usageHoursCache = {};
+    }
+    return this.usageHoursCache;
+  }
+
+  recordUsageHour(tokens) {
+    try {
+      const total = Number(tokens) || 0;
+      if (total <= 0) return;
+      const hours = this.loadUsageHours();
+      const hour = new Date().getHours();
+      const entry = hours[hour] || { runs: 0, tokens: 0 };
+      entry.runs += 1;
+      entry.tokens += total;
+      hours[hour] = entry;
+      this.usageHoursCache = hours;
+      fs.writeFile(this.usageHoursPath, JSON.stringify(hours, null, 2), 'utf8').catch(() => {});
+    } catch (error) {
+      this.log('warn', 'usage-hours:record-failed', { error: error?.message || String(error) });
+    }
+  }
+
+  getUsageInsights() {
+    const hours = this.loadUsageHours();
+    const histogram = Array.from({ length: 24 }, (_, hour) => ({
+      hour,
+      runs: Number(hours[hour]?.runs) || 0,
+      tokens: Number(hours[hour]?.tokens) || 0
+    }));
+    const active = histogram.filter((bucket) => bucket.runs > 0);
+    const peaks = [...active].sort((a, b) => b.tokens - a.tokens).slice(0, 3);
+    const totalTokens = active.reduce((sum, bucket) => sum + bucket.tokens, 0);
+    const totalRuns = active.reduce((sum, bucket) => sum + bucket.runs, 0);
+    return {
+      histogram,
+      totalTokens,
+      totalRuns,
+      peakHours: peaks.map((bucket) => ({ hour: bucket.hour, tokens: bucket.tokens, runs: bucket.runs }))
+    };
   }
 
   appendSoulContext(base, cwd) {
@@ -805,8 +1004,8 @@ class PiSdkSessionManager {
     return { agentsFiles };
   }
 
-  async createCustomTools(cwd, settingsManager, runtimeRef) {
-    return this.buildCustomTools(cwd, settingsManager, runtimeRef);
+  async createCustomTools(cwd, settingsManager, runtimeRef, options = {}) {
+    return this.buildCustomTools(cwd, settingsManager, runtimeRef, options);
   }
 
   async createGuardedBashTool(cwd, settingsManager, runtimeRef) {
@@ -853,10 +1052,1036 @@ class PiSdkSessionManager {
     };
   }
 
-  async buildCustomTools(cwd, settingsManager, runtimeRef) {
+  // write/edit wrappers that snapshot the pre-edit file (checkpoint) and
+  // attach a structured diff to the tool result so the renderer can show a
+  // real diff card with revert controls. In "review" mode each change pauses
+  // the run until the user accepts it in the chat.
+  async createTrackedWriteTool(cwd, runtimeRef) {
+    const sdk = await this.sdk();
+    const base = sdk.createWriteToolDefinition(cwd);
+    const execute = base.execute.bind(base);
+    const self = this;
+
+    return {
+      ...base,
+      execute: async (toolCallId, params, signal, onUpdate, ctx) => {
+        const active = runtimeRef?.current || self.active;
+        await self.gateEditReview(active, toolCallId, 'write', params);
+        const tracking = await self.beginFileEdit(active, params?.path);
+        const result = await execute(toolCallId, params, signal, onUpdate, ctx);
+        return self.finishFileEdit(active, tracking, result);
+      }
+    };
+  }
+
+  async createTrackedEditTool(cwd, runtimeRef) {
+    const sdk = await this.sdk();
+    const base = sdk.createEditToolDefinition(cwd);
+    const execute = base.execute.bind(base);
+    const self = this;
+
+    return {
+      ...base,
+      execute: async (toolCallId, params, signal, onUpdate, ctx) => {
+        const active = runtimeRef?.current || self.active;
+        await self.gateEditReview(active, toolCallId, 'edit', params);
+        const tracking = await self.beginFileEdit(active, params?.path);
+        const result = await execute(toolCallId, params, signal, onUpdate, ctx);
+        return self.finishFileEdit(active, tracking, result);
+      }
+    };
+  }
+
+  // Reads the pre-change file state without touching checkpoints yet — the
+  // review gate needs it to preview the diff before anything is applied.
+  async captureFileState(active, rawPath) {
+    const cwd = active?.cwd || this.getDefaultWorkspaceRoot() || process.cwd();
+    const absPath = path.resolve(cwd, String(rawPath || '').trim());
+
+    let before = null;
+    let existed = false;
+    try {
+      before = await fs.readFile(absPath);
+      existed = true;
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+    }
+    return { absPath, before, existed, cwd };
+  }
+
+  // Returns when the edit may proceed. Throws when the user rejected it (or
+  // the run was cancelled) so the model sees the refusal as a tool error.
+  async gateEditReview(active, toolCallId, toolName, params) {
+    if (normalizeEditReviewMode(this.getSettings()?.editReview) !== 'review') return;
+    if (active?.editReviewAcceptAll) return;
+    if (!active) return;
+
+    const pre = await this.captureFileState(active, params?.path);
+    const preview = this.buildEditPreview(toolName, params, pre);
+    const reviewId = randomUUID();
+    const fileChange = {
+      path: relativeDisplayPath(pre.absPath, pre.cwd),
+      absolutePath: pre.absPath,
+      created: !pre.existed,
+      added: preview.change.added,
+      removed: preview.change.removed,
+      hunks: preview.change.hunks,
+      truncated: preview.change.truncated,
+      binary: preview.change.binary,
+      checkpointId: null,
+      ...(preview.note ? { note: preview.note } : {})
+    };
+
+    const message = `Waiting for edit review — ${fileChange.path}`;
+    this.setRuntimeStatus(active, 'running', message);
+    this.emit({ type: 'status', message: `${message}. Accept it in the chat to continue.`, sessionId: active.id });
+    this.emit({
+      type: 'edit:review-request',
+      id: reviewId,
+      toolCallId: String(toolCallId || ''),
+      toolName,
+      fileChange,
+      sessionId: active.id
+    });
+    this.log('info', 'edit-review:requested', { sessionId: active.id, reviewId, tool: toolName, path: fileChange.path });
+
+    const decision = await new Promise((resolve) => {
+      this.pendingEditReviews.set(reviewId, { resolve, active, toolCallId: String(toolCallId || '') });
+    });
+
+    this.emit({ type: 'edit:review-settled', id: reviewId, decision, sessionId: active.id });
+    active.lastEditReviewDecision = decision;
+    if (decision !== 'accept') {
+      const message = decision === 'cancelled'
+        ? 'Edit review cancelled — the run was stopped before this change was applied.'
+        : 'The user rejected this edit. Do not retry the same change; ask how to proceed or adjust the approach.';
+      this.log('info', 'edit-review:rejected', { sessionId: active.id, reviewId, cancelled: decision === 'cancelled' });
+      throw new Error(message);
+    }
+    this.log('info', 'edit-review:accepted', { sessionId: active.id, reviewId });
+  }
+
+  buildEditPreview(toolName, params, pre) {
+    if (looksBinary(pre.before)) {
+      return { change: { binary: true, hunks: [], truncated: false, added: null, removed: null }, note: 'Binary file — contents not shown.' };
+    }
+    const beforeText = pre.existed ? pre.before.toString('utf8') : null;
+
+    if (toolName === 'write') {
+      const change = computeFileChange(beforeText, String(params?.content ?? ''), { cap: { maxLines: 200, maxLineChars: 500 } });
+      return { change };
+    }
+
+    const applied = applyExactEdits(beforeText ?? '', Array.isArray(params?.edits) ? params.edits : []);
+    const change = computeFileChange(beforeText, applied.text, { cap: { maxLines: 200, maxLineChars: 500 } });
+    return {
+      change,
+      ...(applied.unmatched > 0
+        ? { note: `${applied.unmatched} of ${params.edits.length} edits could not be preview-matched exactly; the applied result may use fuzzy matching.` }
+        : {})
+    };
+  }
+
+  async decideEditReview(sessionId, reviewId, decision) {
+    const entry = this.pendingEditReviews.get(String(reviewId || ''));
+    if (!entry) throw new Error('This edit review is no longer pending.');
+    if (entry.active?.id && sessionId && entry.active.id !== sessionId) {
+      throw new Error('Edit review belongs to a different session.');
+    }
+
+    const normalized = ['accept', 'reject', 'accept-all'].includes(decision) ? decision : 'reject';
+    if (normalized === 'accept-all') {
+      entry.active.editReviewAcceptAll = true;
+      this.emit({ type: 'status', message: 'Edit review: accepting the remaining edits in this run', sessionId: entry.active?.id });
+      // A single turn can fire several parallel write/edit calls that are
+      // all waiting; accept-all must release every one of them. Each gate
+      // emits its own settled event once its promise resolves.
+      for (const [otherId, other] of [...this.pendingEditReviews]) {
+        if (other.active?.id !== entry.active?.id) continue;
+        this.pendingEditReviews.delete(otherId);
+        other.resolve('accept');
+      }
+    } else {
+      this.emit({
+        type: 'status',
+        message: normalized === 'accept' ? 'Applying reviewed edit…' : 'Edit rejected — telling the agent',
+        sessionId: entry.active?.id
+      });
+      this.pendingEditReviews.delete(String(reviewId));
+      entry.resolve(normalized);
+    }
+    return { ok: true, decision: normalized };
+  }
+
+  rejectPendingEditReviews(sessionId, reason = 'cancelled') {
+    for (const [reviewId, entry] of [...this.pendingEditReviews]) {
+      if (sessionId && entry.active?.id !== sessionId) continue;
+      this.pendingEditReviews.delete(reviewId);
+      this.emit({ type: 'edit:review-settled', id: reviewId, decision: reason, sessionId: entry.active?.id });
+      entry.resolve(reason);
+    }
+  }
+
+  async beginFileEdit(active, rawPath, preState = null) {
+    const cwd = active?.cwd || this.getDefaultWorkspaceRoot() || process.cwd();
+    const absPath = preState?.absPath || path.resolve(cwd, String(rawPath || '').trim());
+    let before = preState ? preState.before : null;
+    let existed = preState ? preState.existed : false;
+
+    if (!preState) {
+      try {
+        before = await fs.readFile(absPath);
+        existed = true;
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+      }
+    }
+
+    let checkpointId = active?.currentRunCheckpointId || null;
+    if (active) {
+      try {
+        if (!checkpointId) {
+          const label = active.initialPromptText
+            ? `Before: ${shortStatusValue(active.initialPromptText, 80)}`
+            : 'Before agent edits';
+          const checkpoint = await this.checkpoints.createCheckpoint(active.id, label);
+          checkpointId = checkpoint.id;
+          active.currentRunCheckpointId = checkpointId;
+          if (active.changeRunId) this.checkpointRunIds.set(checkpointId, active.changeRunId);
+          this.emit({
+            type: 'checkpoint:created',
+            sessionId: active.id,
+            checkpointId,
+            label
+          });
+        }
+        await this.checkpoints.snapshotFile(active.id, checkpointId, absPath);
+      } catch (error) {
+        checkpointId = null;
+        if (active) active.currentRunCheckpointId = null;
+        this.log('warn', 'checkpoints:snapshot-failed', {
+          sessionId: active?.id,
+          path: absPath,
+          error: error?.message || String(error)
+        });
+      }
+    }
+
+    return { absPath, before, existed, checkpointId, cwd };
+  }
+
+  async finishFileEdit(active, tracking, result) {
+    try {
+      let after = null;
+      try {
+        after = await fs.readFile(tracking.absPath);
+      } catch {
+        after = null;
+      }
+
+      const binary = looksBinary(tracking.before) || looksBinary(after);
+      const change = binary
+        ? { binary: true, hunks: [], truncated: false, added: null, removed: null }
+        : computeFileChange(
+          tracking.existed ? tracking.before.toString('utf8') : null,
+          after ? after.toString('utf8') : ''
+        );
+
+      result.details = {
+        ...(result?.details || {}),
+        yoloFileChange: {
+          path: relativeDisplayPath(tracking.absPath, tracking.cwd),
+          absolutePath: tracking.absPath,
+          created: !tracking.existed,
+          added: change.added,
+          removed: change.removed,
+          hunks: change.hunks,
+          truncated: change.truncated,
+          binary: change.binary || false,
+          checkpointId: tracking.checkpointId || null
+        }
+      };
+
+      // Track the run's change set (for the run summary + conflict-safe
+      // restore).
+      const runId = active?.changeRunId;
+      if (runId) {
+        try {
+          this.changesets.record(runId, {
+            absolutePath: tracking.absPath,
+            path: result.details.yoloFileChange.path,
+            created: !tracking.existed,
+            added: change.added || 0,
+            removed: change.removed || 0,
+            reviewDecision: active.editReviewAcceptAll ? 'accept-all' : (active.lastEditReviewDecision || null)
+          });
+          await this.changesets.recordPostState(runId, tracking.absPath);
+        } catch (error) {
+          this.log('warn', 'changesets:record-failed', { path: tracking.absPath, error: error?.message || String(error) });
+        }
+      }
+    } catch (error) {
+      this.log('warn', 'diff:compute-failed', {
+        sessionId: active?.id,
+        path: tracking?.absPath,
+        error: error?.message || String(error)
+      });
+    }
+    return result;
+  }
+
+  // Converts renderer dataUrls into SDK ImageContent parts. Vision-capable
+  // models get the parts; text-only models get files saved under
+  // .yolo-auto/attachments/ plus a textual note so the model can read them
+  // back or reference the paths.
+  async preparePromptImages(images, active) {
+    const result = { parts: [], notes: [] };
+    if (!Array.isArray(images) || images.length === 0) return result;
+
+    const valid = images
+      .map((entry) => String(entry?.dataUrl || entry || ''))
+      .filter((dataUrl) => dataUrl.startsWith('data:'))
+      .slice(0, MAX_IMAGES);
+
+    if (valid.length === 0) return result;
+
+    const capabilities = resolveModelCapabilities(this.getSettings()?.model);
+    const vision = capabilities.input.includes('image');
+    const cwd = active?.cwd || this.getDefaultWorkspaceRoot() || process.cwd();
+
+    for (const dataUrl of valid) {
+      const match = dataUrl.match(/^data:([a-zA-Z0-9/+.-]+);base64,(.+)$/);
+      if (!match) continue;
+      const mime = match[1].toLowerCase();
+      const data = match[2];
+      if (!SUPPORTED_IMAGE_MIMES.includes(mime) || data.length > MAX_IMAGE_BYTES) continue;
+
+      if (vision) {
+        result.parts.push({ type: 'image', data, mimeType: mime });
+        continue;
+      }
+
+      try {
+        const ext = mime.split('/')[1].replace('jpeg', 'jpg');
+        const dir = path.join(cwd, '.yolo-auto', 'attachments');
+        await fs.mkdir(dir, { recursive: true });
+        const file = path.join(dir, `pasted-${Date.now()}-${result.notes.length}.${ext}`);
+        await fs.writeFile(file, Buffer.from(data, 'base64'));
+        result.notes.push(`Image attachment saved to ${relativeDisplayPath(file, cwd)} (this model cannot see images inline).`);
+      } catch (error) {
+        this.log('warn', 'vision:paste-save-failed', { error: error?.message || String(error) });
+      }
+    }
+
+    if (vision && result.parts.length > 0) {
+      this.log('info', 'vision:images-attached', { count: result.parts.length });
+    }
+    return result;
+  }
+
+  // ---- user-defined /commands (home base commands/*.md) ----
+
+  customCommandDirs() {
+    return [path.join(this.agentDir, 'commands')].filter(Boolean);
+  }
+
+  async loadCustomCommands({ maxAgeMs = 30_000 } = {}) {
+    if (this.customCommandsCache && Date.now() - this.customCommandsCache.at < maxAgeMs) {
+      return this.customCommandsCache.result;
+    }
+    const result = loadCustomCommands(this.customCommandDirs());
+    this.customCommandsCache = { at: Date.now(), result };
+    return result;
+  }
+
+  // Returns the expanded prompt when the text invokes a custom command,
+  // otherwise null. /skill:, /goal*, /compact and the other built-ins are
+  // left untouched for their own handlers.
+  async expandCustomCommand(text) {
+    const source = String(text || '').trim();
+    if (!source.startsWith('/')) return null;
+    const match = source.match(/^\/([a-z0-9][a-z0-9-]*)(?:\s+([\s\S]+))?$/);
+    if (!match) return null;
+    if (BUILTIN_COMMAND_PREFIXES.some((prefix) => match[1] === prefix || match[1].startsWith(prefix))) return null;
+
+    const { commands } = await this.loadCustomCommands();
+    const command = commands.find((entry) => entry.name === match[1]);
+    if (!command) return null;
+
+    this.log('info', 'custom-command:expanded', { name: command.name, sourceDir: command.sourceDir });
+    return expandCommand(command.template, match[2] || '');
+  }
+
+  async expandPromptMentions(active, text) {
+    const source = String(text || '');
+    if (!source.trim() || /^[!/<]/.test(source.trim())) return source;
+
+    const cwd = active?.cwd || this.getDefaultWorkspaceRoot() || process.cwd();
+    const tokens = new Set();
+    for (const match of source.matchAll(/(^|[\s([{])@([^\s@<>]+)/g)) {
+      // Trim sentence punctuation that trails the mention, keeping interior
+      // dots/slashes that belong to the path.
+      const token = String(match[2] || '').replace(/[,.;:!?)\]}'"]+$/g, '').trim();
+      if (token) tokens.add(token);
+    }
+    if (tokens.size === 0) return source;
+
+    const blocks = [];
+    let totalChars = 0;
+    let attached = 0;
+
+    for (const token of tokens) {
+      if (attached >= MENTION_MAX_FILES || totalChars >= MENTION_MAX_TOTAL_CHARS) break;
+      const absPath = path.resolve(cwd, token);
+      try {
+        const stat = await fs.stat(absPath);
+        if (!stat.isFile() || stat.size > MENTION_MAX_FILE_BYTES) continue;
+        const content = await fs.readFile(absPath);
+        if (looksBinary(content)) continue;
+        let text = content.toString('utf8');
+        if (text.length > MENTION_MAX_FILE_CHARS) {
+          text = `${text.slice(0, MENTION_MAX_FILE_CHARS)}\n… (truncated)`;
+        }
+        if (totalChars + text.length > MENTION_MAX_TOTAL_CHARS) {
+          text = text.slice(0, Math.max(0, MENTION_MAX_TOTAL_CHARS - totalChars));
+        }
+        if (!text.trim()) continue;
+        blocks.push(`<file path="${relativeDisplayPath(absPath, cwd)}">\n${text}\n</file>`);
+        totalChars += text.length;
+        attached += 1;
+      } catch {
+        continue;
+      }
+    }
+
+    if (blocks.length === 0) return source;
+    return `${source.trimEnd()}${ATTACHED_FILES_OPEN}\n${blocks.join('\n')}\n${ATTACHED_FILES_CLOSE}`;
+  }
+
+  async listCheckpoints(id) {
+    const active = await this.requireActive(id);
+    return this.checkpoints.listCheckpoints(active.id);
+  }
+
+  async restoreCheckpoint(id, checkpointId) {
+    const active = await this.requireActive(id);
+    if (active.session.isStreaming || active.runInProgress) {
+      throw new Error('Cancel the running session before restoring a checkpoint.');
+    }
+    const result = await this.checkpoints.restoreCheckpoint(active.id, checkpointId);
+    this.log('info', 'checkpoints:restored', {
+      sessionId: active.id,
+      checkpointId,
+      restored: result.restored,
+      removed: result.removed,
+      failures: result.failures.length
+    });
+    this.emit({
+      type: 'status',
+      message: `Checkpoint restored: ${result.restored} file(s) reverted, ${result.removed} created file(s) removed`,
+      sessionId: active.id
+    });
+    return result;
+  }
+
+  async revertCheckpointFile(id, checkpointId, absolutePath) {
+    const active = await this.requireActive(id);
+    if (active.session.isStreaming || active.runInProgress) {
+      throw new Error('Cancel the running session before restoring files.');
+    }
+    const result = await this.checkpoints.revertFile(active.id, checkpointId, absolutePath);
+    this.log('info', 'checkpoints:file-reverted', { sessionId: active.id, checkpointId, path: absolutePath });
+    this.emit({
+      type: 'status',
+      message: result.restored ? `Reverted ${relativeDisplayPath(absolutePath, active.cwd)}` : `Removed ${relativeDisplayPath(absolutePath, active.cwd)}`,
+      sessionId: active.id
+    });
+    return result;
+  }
+
+  // ---- MCP integration ----
+  // Discovered servers are opt-in: nothing connects until the user enables a
+  // server in Settings → MCP. Enabled servers' tools join the session as
+  // mcp__<server>__<tool> custom tools; a failing server never blocks
+  // session creation.
+
+  async discoverMcp(cwd, { maxAgeMs = 30_000 } = {}) {
+    const now = Date.now();
+    if (this.mcpDiscoveryCache && now - this.mcpDiscoveryCache.at < maxAgeMs && this.mcpDiscoveryCache.cwd === (cwd || '')) {
+      return this.mcpDiscoveryCache.result;
+    }
+    const result = await discoverMcpServers({ workspaceRoot: cwd || this.getDefaultWorkspaceRoot() || process.cwd() });
+    this.mcpDiscoveryCache = { at: now, cwd: cwd || '', result };
+    return result;
+  }
+
+  mcpEnabledEntries() {
+    const mcp = normalizeMcpSettings(this.getSettings()?.mcp);
+    return mcp.entries || {};
+  }
+
+  async listMcpForRenderer(cwd) {
+    const { servers } = await this.discoverMcp(cwd, { maxAgeMs: 0 });
+    const entries = this.mcpEnabledEntries();
+    return servers.map((server) => toRendererServer(server, { enabled: entries[server.name]?.enabled === true }));
+  }
+
+  async setMcpEnabled(name, enabled, cwd) {
+    const cleanName = String(name || '').trim();
+    if (!cleanName) throw new Error('Server name is required.');
+    const entries = this.mcpEnabledEntries();
+    entries[cleanName] = { enabled: enabled !== false };
+    if (!enabled) this.closeMcpClient(cleanName);
+    this.mcpDiscoveryCache = null;
+    return { entries };
+  }
+
+  ensureMcpClient(definition) {
+    let client = this.mcpClients.get(definition.name);
+    if (!client || client.closing || (!client.initialized && client.initPromise === null)) {
+      client = new McpClient(definition, { log: this.log, clientVersion: this.appVersion || '' });
+      this.mcpClients.set(definition.name, client);
+    }
+    return client;
+  }
+
+  closeMcpClient(name) {
+    const client = this.mcpClients.get(name);
+    if (client) {
+      client.close();
+      this.mcpClients.delete(name);
+    }
+  }
+
+  closeMcpClients() {
+    for (const name of [...this.mcpClients.keys()]) this.closeMcpClient(name);
+  }
+
+  // Probe connects once (without persisting the client unless the server is
+  // enabled) so the Settings pane can show real tool counts and errors.
+  async probeMcpServer(name, cwd) {
+    const { servers } = await this.discoverMcp(cwd, { maxAgeMs: 0 });
+    const definition = servers.find((server) => server.name === name);
+    if (!definition) throw new Error(`MCP server "${name}" was not found. Refresh discovery and try again.`);
+
+    const enabled = this.mcpEnabledEntries()[name]?.enabled === true;
+    const client = enabled ? this.ensureMcpClient(definition) : new McpClient(definition, { log: this.log });
+    try {
+      const tools = await client.listTools();
+      const [resources, prompts] = await Promise.all([
+        listResources(client).catch(() => []),
+        listPrompts(client).catch(() => [])
+      ]);
+      return {
+        ok: true,
+        enabled,
+        serverInfo: client.serverInfo ? { name: client.serverInfo.name || '', version: client.serverInfo.version || '' } : null,
+        toolNames: tools.map((tool) => String(tool?.name || '')).filter(Boolean),
+        resourceCount: resources.length,
+        promptNames: prompts.map((prompt) => String(prompt?.name || '')).filter(Boolean)
+      };
+    } catch (error) {
+      if (!enabled) client.close();
+      return { ok: false, enabled, error: cleanErrorMessage(error) };
+    }
+  }
+
+  // Renders an MCP server prompt template into plain text for the composer,
+  // so the user can review and edit it before sending.
+  async getMcpPromptText(id, serverName, promptName) {
+    const active = await this.requireActive(id, { select: false });
+    const cwd = active?.cwd || this.getDefaultWorkspaceRoot() || process.cwd();
+    const { servers } = await this.discoverMcp(cwd);
+    const definition = servers.find((server) => server.name === serverName);
+    if (!definition) throw new Error(`MCP server "${serverName}" was not found.`);
+
+    const enabled = this.mcpEnabledEntries()[serverName]?.enabled === true;
+    const client = enabled ? this.ensureMcpClient(definition) : new McpClient(definition, { log: this.log });
+    try {
+      const { getPrompt } = require('./mcp-extras');
+      const result = await getPrompt(client, promptName, {});
+      if (!result.ok) return result;
+      const messages = Array.isArray(result.messages) ? result.messages : [];
+      const userTexts = [];
+      for (const message of messages) {
+        const content = Array.isArray(message?.content) ? message.content : [];
+        const text = content.filter((part) => part?.type === 'text').map((part) => part.text || '').join('\n').trim();
+        if (text && (message.role === 'user' || userTexts.length === 0)) userTexts.push(text);
+      }
+      const text = userTexts.join('\n\n').trim();
+      if (!text) return { ok: false, error: 'This prompt has no text content.' };
+      return { ok: true, text };
+    } finally {
+      if (!enabled) client.close();
+    }
+  }
+
+  async createMcpTools(cwd, runtimeRef) {
+    const entries = this.mcpEnabledEntries();
+    const enabledNames = Object.entries(entries).filter(([, entry]) => entry?.enabled).map(([name]) => name);
+    if (enabledNames.length === 0) return [];
+
+    const { servers } = await this.discoverMcp(cwd);
     const { Type } = await this.typebox();
+    const tools = [];
+
+    for (const name of enabledNames) {
+      const definition = servers.find((server) => server.name === name);
+      if (!definition) {
+        this.log('warn', 'mcp:server-definition-missing', { server: name, hint: 'the config may have been removed' });
+        continue;
+      }
+
+      let serverTools;
+      try {
+        const client = this.ensureMcpClient(definition);
+        serverTools = await client.listTools();
+      } catch (error) {
+        this.log('warn', 'mcp:server-unavailable', { server: name, error: error?.message || String(error) });
+        this.emit({
+          type: 'status',
+          message: `MCP server "${name}" unavailable — its tools are skipped this session`,
+          sessionId: runtimeRef?.current?.id || this.active?.id || ''
+        });
+        continue;
+      }
+
+      for (const serverTool of serverTools) {
+        const tool = this.mcpToolToCustomTool(definition, serverTool, Type);
+        if (tool) tools.push(tool);
+      }
+      this.log('info', 'mcp:tools-registered', { server: name, tools: serverTools.length });
+    }
+
+    return tools;
+  }
+
+  mcpToolToCustomTool(definition, serverTool, Type) {
+    const toolName = String(serverTool?.name || '').trim();
+    if (!toolName) return null;
+    const fullName = `mcp__${definition.name}__${toolName}`;
+    const description = String(serverTool?.description || toolName).slice(0, 2000);
+    const inputSchema = serverTool?.inputSchema && typeof serverTool.inputSchema === 'object'
+      ? serverTool.inputSchema
+      : null;
+    const self = this;
+
+    return {
+      name: fullName,
+      label: `${definition.name} · ${toolName}`,
+      description: `[MCP server: ${definition.name}] ${description}`,
+      promptSnippet: `Call the ${toolName} tool on the ${definition.name} MCP server.`,
+      parameters: inputSchema && inputSchema.type === 'object'
+        ? Type.Unsafe(inputSchema)
+        : Type.Object({}, { additionalProperties: true }),
+      execute: async (_toolCallId, params, signal) => {
+        if (signal?.aborted) throw new Error('MCP call cancelled before it started.');
+        const client = self.ensureMcpClient(definition);
+        const result = await client.callTool(toolName, params || {});
+        if (signal?.aborted) throw new Error('MCP call cancelled.');
+        if (!result.ok) throw new Error(result.text.slice(0, 2000) || `MCP tool ${fullName} failed.`);
+        return {
+          content: [{ type: 'text', text: result.text }],
+          details: { mcp: { server: definition.name, tool: toolName, truncated: result.truncated } }
+        };
+      }
+    };
+  }
+
+  // The sanctioned git path: bash blocks the agent from git mutations, so
+  // commits flow through this tool with a human confirmation dialog.
+  async createGitCommitTool(runtimeRef) {
+    const { Type } = await this.typebox();
+    const self = this;
+    return {
+      name: 'git_commit',
+      label: 'Git Commit',
+      description: 'Propose a git commit for the workspace. YOLO Auto asks the user to confirm before anything is committed. Omit files (or pass "all") to stage every change; otherwise pass explicit paths.',
+      promptSnippet: 'Propose a git commit; the user confirms before it runs.',
+      parameters: Type.Object({
+        message: Type.String({ description: 'Commit message (clear, imperative, conventional style).' }),
+        files: Type.Optional(Type.Array(Type.String({ description: 'Paths to stage. Omit for all changes.' })))
+      }, { additionalProperties: false }),
+      execute: async (_toolCallId, params, _signal) => {
+        const active = runtimeRef?.current || self.active;
+        const cwd = active?.cwd || self.getDefaultWorkspaceRoot() || process.cwd();
+        const message = String(params?.message || '').trim();
+        if (message.length < 3) throw new Error('Commit message is too short.');
+
+        const files = Array.isArray(params?.files) && params.files.length > 0
+          ? params.files.map((file) => String(file))
+          : 'all';
+
+        const approved = await self.requestGitCommitApproval({
+          message,
+          files: files === 'all' ? 'all changed files' : files.join(', '),
+          cwd
+        });
+        if (!approved) {
+          throw new Error('The user declined this commit. Nothing was committed — ask how they want to proceed.');
+        }
+
+        const result = await commitFiles(cwd, { message, files });
+        if (!result.ok) throw new Error(`Commit failed: ${result.error}`);
+        const branch = await getCurrentBranch(cwd).catch(() => null);
+        return {
+          content: [{ type: 'text', text: `Committed ${result.hash}${branch ? ` on ${branch}` : ''}: ${message}` }],
+          details: { git: { hash: result.hash, branch: branch || '' } }
+        };
+      }
+    };
+  }
+
+  // Symbol search over a cached index of the workspace (regex-level
+  // extraction; no AST dependency). Gives the model jump-to-symbol without
+  // burning grep calls.
+  async createSearchSymbolsTool(runtimeRef) {
+    const { Type } = await this.typebox();
+    const self = this;
+    return {
+      name: 'search_symbols',
+      label: 'Search Symbols',
+      description: 'Search function/class/definition symbols in the workspace code by name. Returns symbol name, kind, file, and line. Much cheaper than grep for finding where something is defined.',
+      promptSnippet: 'Find where a function/class/definition lives by symbol name.',
+      parameters: Type.Object({
+        query: Type.String({ description: 'Symbol name or prefix to search for.' })
+      }, { additionalProperties: false }),
+      execute: async (_toolCallId, params, _signal) => {
+        const query = String(params?.query || '').trim();
+        if (!query) throw new Error('query is required.');
+        const active = runtimeRef?.current || self.active;
+        const cwd = active?.cwd || self.getDefaultWorkspaceRoot() || process.cwd();
+
+        const index = await self.ensureSymbolIndex(cwd);
+        const matches = searchSymbols(index, query, { limit: 30 });
+        if (matches.length === 0) {
+          return { content: [{ type: 'text', text: `No symbols matching "${query}".` }], details: { symbols: { query, count: 0 } } };
+        }
+        const lines = matches.map((match) => `${match.kind.padEnd(9)} ${match.name}  (${match.path}:${match.line})`);
+        return {
+          content: [{ type: 'text', text: lines.join('\n') }],
+          details: { symbols: { query, count: matches.length } }
+        };
+      }
+    };
+  }
+
+  // Subagents: a fresh session per focused task, run in its own context and
+  // inspected like any other session. Parallel calls from one parent turn
+  // execute concurrently (the SDK runs tool calls in parallel). Children are
+  // one level deep and bypass the user concurrency limit with their own cap.
+  async createSpawnAgentTool(runtimeRef) {
+    const { Type } = await this.typebox();
+    const self = this;
+    return {
+      name: 'spawn_agent',
+      label: 'Spawn Agent',
+      description: 'Run a subagent on a focused task in a fresh session (same workspace and tools, except it cannot spawn further agents). Returns the subagent\'s final answer. Spawn several in one turn for parallel independent work. Subagent sessions appear in the Sessions list for inspection.',
+      promptSnippet: 'Delegate a focused task to a subagent session; results come back as text.',
+      parameters: Type.Object({
+        task: Type.String({ description: 'Complete, self-contained instructions for the subagent.' }),
+        context: Type.Optional(Type.String({ description: 'Background the subagent needs (file paths, decisions, constraints).' }))
+      }, { additionalProperties: false }),
+      execute: async (_toolCallId, params, _signal) => {
+        const parent = runtimeRef?.current || self.active;
+        const task = String(params?.task || '').trim();
+        if (!task) throw new Error('task is required.');
+        if (parent?.isSubagent) throw new Error('Subagents cannot spawn their own agents.');
+        if (!parent) throw new Error('No parent session to delegate from.');
+
+        if ((parent.activeSubagents || 0) >= 3) {
+          throw new Error('Subagent limit reached (3 concurrent). Let the running ones finish first.');
+        }
+        parent.activeSubagents = (parent.activeSubagents || 0) + 1;
+
+        let subSummary;
+        try {
+          subSummary = await self.createSession({
+            workspaceRoot: parent.cwd,
+            thinkingLevel: parent.session?.thinkingLevel,
+            select: false,
+            isSubagent: true
+          });
+          const subRuntime = self.runtimes.get(subSummary.id);
+          if (subRuntime) {
+            subRuntime.parentSessionId = parent.id;
+            subRuntime.initialPromptText = task;
+          }
+          self.emitSessionsChanged();
+
+          const prompt = params?.context
+            ? `${task}\n\nContext from the coordinating agent:\n${String(params.context).slice(0, 8000)}`
+            : task;
+
+          const timeoutMs = 5 * 60 * 1000;
+          let timeoutHandle;
+          const timeout = new Promise((_, reject) => {
+            timeoutHandle = setTimeout(() => reject(new Error('subagent-timeout')), timeoutMs);
+            timeoutHandle.unref?.();
+          });
+          let result;
+          try {
+            result = await Promise.race([self.run(subSummary.id, prompt, { internal: true }), timeout]);
+          } finally {
+            clearTimeout(timeoutHandle);
+          }
+
+          const content = String(result?.content || '').trim() || '(subagent finished without a visible answer)';
+          return {
+            content: [{ type: 'text', text: `${content}\n\n(Subagent session "${shortStatusValue(task, 60)}" is kept in the Sessions list for inspection.)` }],
+            details: { subagent: { sessionId: subSummary.id, task: shortStatusValue(task, 120) } }
+          };
+        } catch (error) {
+          if (String(error?.message || '') === 'subagent-timeout' && subSummary?.id) {
+            self.cancel(subSummary.id).catch(() => {});
+            throw new Error('The subagent timed out after 5 minutes and was cancelled.');
+          }
+          throw error;
+        } finally {
+          parent.activeSubagents = Math.max(0, (parent.activeSubagents || 1) - 1);
+        }
+      }
+    };
+  }
+
+  // ---- Plan mode / Agent mode ----
+  // One engine, two UX: Agent mode auto-approves the plan as a live todo
+  // list; Plan mode (Devin-style megaplan) pauses the run until the user
+  // approves, rejects, or asks for revisions.
+
+  MODE_PROMPTS = {
+    agent: [
+      'AGENT MODE. Work autonomously end-to-end until the goal is done:',
+      '1. First call plan_submit with the goal broken into 3-8 concrete steps.',
+      '2. Execute the steps yourself, calling plan_update(step, status) as you start and finish each one ("active" when starting, "done" or "failed" when finished).',
+      '3. Verify your work (run checks/tests/read back files). If something fails, fix it and iterate — do not stop to ask unless truly blocked.',
+      '4. When all steps are done, summarize what changed.'
+    ].join('\n'),
+    plan: [
+      'PLAN MODE (megaplan). Draft first, execute after approval:',
+      '1. Call plan_submit with the goal broken into 3-8 concrete, reviewable steps (mention files each step will touch). Then STOP and wait — your plan_submit call blocks until the user decides.',
+      '2. If approved, execute step by step, calling plan_update(step, status) as each starts and finishes.',
+      '3. If rejected, do not execute; ask the user how to adjust the plan.'
+    ].join('\n')
+  };
+
+  async createPlanTools(runtimeRef) {
+    const { Type } = await this.typebox();
+    const self = this;
+    return [{
+      name: 'plan_submit',
+      label: 'Plan',
+      description: 'Submit the execution plan for this run: a short goal plus 3-8 concrete steps. In Plan mode the user must approve it before you may execute; in Agent mode it becomes your live todo list immediately.',
+      promptSnippet: 'Break the work into steps and track them with the plan tools.',
+      parameters: Type.Object({
+        goal: Type.String({ description: 'One sentence describing what this run will accomplish.' }),
+        steps: Type.Array(Type.Object({
+          title: Type.String({ description: 'Short imperative step title.' }),
+          detail: Type.Optional(Type.String({ description: 'What this step involves; mention files it touches.' }))
+        }), { minItems: 1, maxItems: 30 })
+      }, { additionalProperties: false }),
+      execute: async (_toolCallId, params, _signal) => {
+        const active = runtimeRef?.current || self.active;
+        const mode = active?.agentMode === 'plan' ? 'plan' : 'agent';
+        const planId = `plan-${randomUUID()}`;
+        const plan = self.plans.create({
+          id: planId,
+          sessionId: active?.id || '',
+          goal: String(params?.goal || ''),
+          mode,
+          steps: Array.isArray(params?.steps) ? params.steps : []
+        });
+        self.emitPlan(active, plan);
+
+        if (mode === 'plan') {
+          self.setRuntimeStatus(active, 'running', `Waiting for plan approval — ${plan.goal}`);
+          self.emit({ type: 'status', message: 'Plan ready — approve it in the chat to start execution.', sessionId: active.id });
+          self.log('info', 'plan:awaiting-approval', { sessionId: active.id, planId, steps: plan.totals.total });
+
+          const decision = await new Promise((resolve) => {
+            self.pendingPlanApprovals.set(planId, { resolve, active });
+          });
+          self.emitPlan(active, self.plans.get(planId));
+          if (decision.decision !== 'approve') {
+            const message = decision.decision === 'rejected'
+              ? 'The user rejected the plan. Do not execute it; ask how they want to adjust the approach.'
+              : 'The user wants to revise the plan before any execution. Stop and wait for their revised instructions.';
+            self.log('info', 'plan:not-approved', { sessionId: active.id, planId, decision: decision.decision });
+            throw new Error(message);
+          }
+          self.log('info', 'plan:approved', { sessionId: active.id, planId });
+          return {
+            content: [{ type: 'text', text: 'Plan approved by the user. Execute the steps now, updating each one with plan_update as you go.' }],
+            details: { plan: { planId } }
+          };
+        }
+
+        return {
+          content: [{ type: 'text', text: `Plan accepted (${plan.totals.total} steps). Execute now and track progress with plan_update.` }],
+          details: { plan: { planId } }
+        };
+      }
+    }, {
+      name: 'plan_update',
+      label: 'Plan Step',
+      description: 'Update the status of one step of the current run\'s plan. Call with "active" when you start a step and "done"/"failed"/"skipped" when it settles.',
+      promptSnippet: 'Mark plan steps active/done/failed as you work.',
+      parameters: Type.Object({
+        step: Type.Number({ description: 'Step index (0-based) from your plan.' }),
+        status: Type.String({ description: 'active, done, failed, skipped, or pending.' }),
+        note: Type.Optional(Type.String({ description: 'Short outcome note (what happened, what failed).' }))
+      }, { additionalProperties: false }),
+      execute: async (_toolCallId, params, _signal) => {
+        const active = runtimeRef?.current || self.active;
+        const latest = self.latestPlanFor(active?.id);
+        if (!latest) throw new Error('No plan submitted for this run yet — call plan_submit first.');
+        const summary = self.plans.updateStep(latest.id, params?.step, String(params?.status || ''), params?.note);
+        self.emitPlan(active, summary);
+        return {
+          content: [{ type: 'text', text: `Step ${summary.steps[Number(params?.step)]?.title || params?.step} → ${params?.status}.` }],
+          details: { plan: { planId: latest.id } }
+        };
+      }
+    }];
+  }
+
+  // ---- Zero-token combo tools ----
+  // Single calls that replace the grep → read-chunk → pull chains small
+  // models fumble. The system prompt tells the model to prefer these.
+
+  async createComboTools(runtimeRef) {
+    const { Type } = await this.typebox();
+    const self = this;
+    return [{
+      name: 'code_search',
+      label: 'Code Search',
+      description: 'Grep + chunk + pull in ONE call: search file contents for a substring and get back the matching regions WITH surrounding context, merged and line-numbered — ready to reason about without any follow-up reads.',
+      promptSnippet: 'Find code with context in a single call; prefer over grep+read chains.',
+      parameters: Type.Object({
+        pattern: Type.String({ description: 'Substring to search for.' }),
+        glob: Type.Optional(Type.String({ description: 'Filter, e.g. "*.js" or "src/".' })),
+        caseSensitive: Type.Optional(Type.Boolean({ description: 'Default false.' })),
+        contextLines: Type.Optional(Type.Number({ description: 'Context lines around each hit (default 4). Adjacent hits merge.' })),
+        maxMatches: Type.Optional(Type.Number({ description: 'Max matching regions (default 20).' }))
+      }, { additionalProperties: false }),
+      execute: async (_toolCallId, params, _signal) => {
+        const active = runtimeRef?.current || self.active;
+        const cwd = active?.cwd || self.getDefaultWorkspaceRoot() || process.cwd();
+        const result = searchCode(cwd, {
+          pattern: params?.pattern,
+          glob: params?.glob,
+          caseSensitive: params?.caseSensitive,
+          contextLines: params?.contextLines,
+          maxMatches: params?.maxMatches
+        });
+        return { content: [{ type: 'text', text: formatCodeSearchResult(result) }], details: { codeSearch: { matches: result.matches ?? 0, files: result.files ?? 0 } } };
+      }
+    }, {
+      name: 'read_section',
+      label: 'Read Section',
+      description: 'Read just the section of a file you need: jump to a function/class symbol (or a line range) and get that slice with line numbers — instead of streaming the whole file back.',
+      promptSnippet: 'Read one function or line range instead of whole files.',
+      parameters: Type.Object({
+        path: Type.String({ description: 'File path.' }),
+        symbol: Type.Optional(Type.String({ description: 'Function/class name to jump to.' })),
+        startLine: Type.Optional(Type.Number({ description: 'Explicit range start (1-based).' })),
+        endLine: Type.Optional(Type.Number({ description: 'Explicit range end.' }))
+      }, { additionalProperties: false }),
+      execute: async (_toolCallId, params, _signal) => {
+        const active = runtimeRef?.current || self.active;
+        const cwd = active?.cwd || self.getDefaultWorkspaceRoot() || process.cwd();
+        const result = readSection(cwd, params || {});
+        return { content: [{ type: 'text', text: formatReadSectionResult(result) }], details: { section: { path: params?.path, ok: result.ok } } };
+      }
+    }, {
+      name: 'find_and_read',
+      label: 'Find & Read',
+      description: 'Find files by name AND read their contents in ONE call — replaces find → ls → read chains when exploring unfamiliar code.',
+      promptSnippet: 'Locate files by name and read their heads in one call.',
+      parameters: Type.Object({
+        pattern: Type.String({ description: 'File-name substring to match.' }),
+        readTop: Type.Optional(Type.Number({ description: 'How many top matches to read (default 3).' })),
+        maxCharsPerFile: Type.Optional(Type.Number({ description: 'Head budget per file (default 4000).' }))
+      }, { additionalProperties: false }),
+      execute: async (_toolCallId, params, _signal) => {
+        const active = runtimeRef?.current || self.active;
+        const cwd = active?.cwd || self.getDefaultWorkspaceRoot() || process.cwd();
+        const result = findAndRead(cwd, params || {});
+        return { content: [{ type: 'text', text: formatFindAndReadResult(result) }], details: { findRead: { matches: result.matches ?? 0 } } };
+      }
+    }];
+  }
+
+  latestPlanFor(sessionId) {
+    let latest = null;
+    for (const plan of this.plans.plans.values()) {
+      if (sessionId && plan.sessionId !== sessionId) continue;
+      if (!latest || plan.createdAt > latest.createdAt) latest = plan;
+    }
+    return latest;
+  }
+
+  emitPlan(active, plan) {
+    if (!plan) return;
+    this.emit({ type: 'plan:update', sessionId: active?.id || plan.sessionId, plan });
+  }
+
+  async decidePlanApproval(sessionId, planId, decision) {
+    const entry = this.pendingPlanApprovals.get(String(planId || ''));
+    if (!entry) throw new Error('This plan is no longer awaiting approval.');
+    if (entry.active?.id && sessionId && entry.active.id !== sessionId) {
+      throw new Error('Plan belongs to a different session.');
+    }
+
+    const normalized = ['approve', 'reject', 'revise'].includes(decision) ? decision : 'reject';
+    this.pendingPlanApprovals.delete(String(planId));
+    try {
+      this.plans.decide(planId, normalized);
+    } catch (error) {
+      this.log('warn', 'plan:decide-store-failed', { planId, error: error?.message || String(error) });
+    }
+    if (normalized === 'approve') {
+      this.emit({ type: 'status', message: 'Plan approved — starting execution', sessionId: entry.active?.id });
+    } else if (normalized === 'reject') {
+      this.emit({ type: 'status', message: 'Plan rejected — telling the agent', sessionId: entry.active?.id });
+    } else {
+      this.emit({ type: 'status', message: 'Plan sent back for revision', sessionId: entry.active?.id });
+    }
+    entry.resolve({ decision: normalized });
+    return { ok: true, decision: normalized };
+  }
+
+  rejectPendingPlanApprovals(sessionId, reason = 'revise') {
+    for (const [planId, entry] of [...this.pendingPlanApprovals]) {
+      if (sessionId && entry.active?.id !== sessionId) continue;
+      this.pendingPlanApprovals.delete(planId);
+      entry.resolve({ decision: reason });
+    }
+  }
+
+  async ensureSymbolIndex(cwd, { maxAgeMs = 60_000 } = {}) {
+    const key = path.resolve(String(cwd || '.'));
+    const cached = this.symbolIndexCache;
+    if (cached && cached.key === key && Date.now() - cached.at < maxAgeMs) return cached.index;
+    const index = buildSymbolIndex(key);
+    this.symbolIndexCache = { key, at: Date.now(), index };
+    return index;
+  }
+
+  async buildCustomTools(cwd, settingsManager, runtimeRef, { isSubagent = false } = {}) {
+    const { Type } = await this.typebox();
+    const mcpTools = await this.createMcpTools(cwd, runtimeRef);
     return [
       await this.createGuardedBashTool(cwd, settingsManager, runtimeRef),
+      await this.createTrackedWriteTool(cwd, runtimeRef),
+      await this.createTrackedEditTool(cwd, runtimeRef),
+      await this.createGitCommitTool(runtimeRef),
+      await this.createSearchSymbolsTool(runtimeRef),
+      // Subagents never get spawn_agent — decomposition stops one level deep.
+      ...(isSubagent ? [] : [await this.createSpawnAgentTool(runtimeRef)]),
+      ...(await this.createPlanTools(runtimeRef)),
+      ...(await this.createComboTools(runtimeRef)),
+      ...mcpTools,
       {
         name: 'web_fetch',
         label: 'Web Fetch',
@@ -918,10 +2143,10 @@ class PiSdkSessionManager {
       {
         name: 'browser',
         label: 'Browser',
-        description: 'Light browser automation for live HTTP(S) pages: open tabs, list tabs, snapshot readable page state, click visible controls, fill fields, press keys, wait, and close tabs. Use only when web_fetch is not enough.',
+        description: 'Light browser automation for live HTTP(S) pages: open tabs, list tabs, snapshot readable page state, click visible controls, fill fields, press keys, wait, screenshot, and close tabs. Use only when web_fetch is not enough.',
         promptSnippet: 'Automate live browser pages when fetch/search cannot handle dynamic content.',
         parameters: Type.Object({
-          action: Type.String({ description: 'status, tabs, open, snapshot, click, fill, press, wait, or close.' }),
+          action: Type.String({ description: 'status, tabs, open, snapshot, click, fill, press, wait, screenshot, or close.' }),
           url: Type.Optional(Type.String({ description: 'HTTP(S) URL for open.' })),
           label: Type.Optional(Type.String({ description: 'Stable label for a tab.' })),
           targetId: Type.Optional(Type.String({ description: 'Tab id or label.' })),
@@ -934,8 +2159,27 @@ class PiSdkSessionManager {
         }, { additionalProperties: false }),
         execute: async (_toolCallId, params, signal) => {
           const result = await toolBrowser(this, params, signal);
+          const content = [{ type: 'text', text: formatBrowserToolContent(result) }];
+
+          if (result?.screenshotImage) {
+            const capabilities = resolveModelCapabilities(this.getSettings()?.model);
+            if (capabilities.input.includes('image')) {
+              content.push({ type: 'image', data: result.screenshotImage.data, mimeType: result.screenshotImage.mimeType });
+              content[0].text += '\n\nA screenshot of the tab is attached as an image — inspect it visually.';
+            } else {
+              const savedTo = path.join(os.tmpdir(), `yolo-screenshot-${Date.now()}.png`);
+              try {
+                await fs.writeFile(savedTo, Buffer.from(result.screenshotImage.data, 'base64'));
+                content[0].text += `\n\nThe current model cannot see images; the screenshot was saved to ${savedTo}.`;
+              } catch {
+                content[0].text += '\n\nThe current model cannot see images and saving the screenshot failed.';
+              }
+            }
+            delete result.screenshotImage;
+          }
+
           return {
-            content: [{ type: 'text', text: formatBrowserToolContent(result) }],
+            content,
             details: result
           };
         }
@@ -951,6 +2195,7 @@ class PiSdkSessionManager {
       const message = `Thinking (${displayPiThinkingLevel(active.session.thinkingLevel)})…`;
       this.setRuntimeStatus(active, 'running', message);
       this.emit({ type: 'status', message, sessionId });
+      this.logToolDrift(active);
       this.emitMetricsChanged(active);
       this.emitSessionsChanged();
       return;
@@ -1159,6 +2404,7 @@ class PiSdkSessionManager {
             : 'Done';
       this.setRuntimeStatus(active, active.cancelRequested ? 'cancelled' : event.willRetry ? 'retrying' : hadError ? 'error' : 'idle', message);
       this.emit({ type: 'status', message, sessionId });
+      this.emitRunChanges(active);
       this.emitMetricsChanged(active);
       this.emitSessionsChanged();
       return;
@@ -1167,6 +2413,83 @@ class PiSdkSessionManager {
     if (event.type === 'thinking_level_changed' || event.type === 'session_info_changed') {
       this.emitSessionsChanged();
     }
+  }
+
+  // Run-level change summary for the renderer: one card listing everything
+  // the run touched, with the run checkpoint for whole-run revert.
+  emitRunChanges(active) {
+    if (!active?.changeRunId) return;
+    const summary = this.changesets.summarize(active.changeRunId);
+    if (!summary || summary.totals.files === 0) return;
+    this.emit({
+      type: 'run:changes',
+      sessionId: active.id,
+      label: summary.label,
+      files: summary.files,
+      totals: summary.totals,
+      checkpointId: active.currentRunCheckpointId || null
+    });
+  }
+
+  // Files changed outside the app since the run finished — surfaces in the
+  // restore confirmation so users don't blindly overwrite their own edits.
+  async listCheckpointConflicts(id, checkpointId) {
+    const runId = this.checkpointRunIds.get(String(checkpointId || ''));
+    if (!runId) return [];
+    try {
+      return await this.changesets.findConflicts(runId);
+    } catch {
+      return [];
+    }
+  }
+
+  async listGitSummary(id) {
+    const active = await this.requireActive(id, { select: false });
+    const cwd = active?.cwd || this.getDefaultWorkspaceRoot() || process.cwd();
+    const repo = await isRepo(cwd);
+    if (!repo) return { repo: false };
+    const [status, diffStat, log, branch] = await Promise.all([
+      gitStatus(cwd).catch(() => null),
+      gitDiffStat(cwd).catch(() => ({ files: 0, insertions: 0, deletions: 0 })),
+      gitLog(cwd, { limit: 10 }).catch(() => []),
+      getCurrentBranch(cwd).catch(() => null)
+    ]);
+    return {
+      repo: true,
+      branch: branch || status?.branch || '',
+      ahead: status?.ahead || 0,
+      behind: status?.behind || 0,
+      staged: status?.staged || [],
+      unstaged: status?.unstaged || [],
+      untracked: status?.untracked || [],
+      diffStat,
+      log
+    };
+  }
+
+  // The tools array is part of the provider's cacheable prefix. If the
+  // active set changes shape mid-session (e.g. an extension flipping tools
+  // on), every following request re-sends an uncacheable prefix. Log it so
+  // cache-hit regressions are diagnosable.
+  logToolDrift(active) {
+    if (!active?.session || typeof active.session.getActiveToolNames !== 'function') return;
+    const names = [...active.session.getActiveToolNames()].sort();
+    if (!active.lastToolNames) {
+      active.lastToolNames = names;
+      return;
+    }
+    const previous = active.lastToolNames;
+    const added = names.filter((name) => !previous.includes(name));
+    const removed = previous.filter((name) => !names.includes(name));
+    if (added.length > 0 || removed.length > 0) {
+      this.log('warn', 'cache:tools-changed', {
+        sessionId: active.id,
+        added,
+        removed,
+        hint: 'tool list changes bust the provider prefix cache'
+      });
+    }
+    active.lastToolNames = names;
   }
 
   setRuntimeStatus(active, state, message) {
@@ -1255,6 +2578,74 @@ class PiSdkSessionManager {
       source: skill.source || 'unknown',
       sessionId: active.id
     });
+    this.recordSkillUsage(skill.name);
+  }
+
+  // ---- skill usage telemetry (local only) ----
+
+  loadSkillUsage() {
+    if (this.skillUsage) return this.skillUsage;
+    try {
+      const parsed = JSON.parse(fssync.readFileSync(this.skillUsagePath, 'utf8'));
+      this.skillUsage = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      this.skillUsage = {};
+    }
+    return this.skillUsage;
+  }
+
+  recordSkillUsage(name) {
+    try {
+      const usage = this.loadSkillUsage();
+      const entry = usage[name] || { count: 0, lastUsedAt: '' };
+      entry.count = (Number(entry.count) || 0) + 1;
+      entry.lastUsedAt = new Date().toISOString();
+      usage[name] = entry;
+      const payload = JSON.stringify(usage, null, 2);
+      fs.writeFile(this.skillUsagePath, payload, 'utf8').catch(() => {});
+    } catch (error) {
+      this.log('warn', 'skills:usage-record-failed', { name, error: error?.message || String(error) });
+    }
+  }
+
+  // Packages the current conversation into a new skill the user (or the
+  // agent) can refine later. Deterministic template — no model call needed.
+  async createSkillFromSession(id, { name, description } = {}) {
+    const active = await this.requireActive(id);
+    const cleanName = sanitizeSkillFolderName(name);
+    if (!cleanName) throw new Error('Skill name is required — use letters, numbers, dashes, or spaces.');
+    if (/^(?:text-transform|web-research|browser-automation)$/i.test(cleanName)) {
+      throw new Error(`"${cleanName}" is a starter skill and cannot be overwritten.`);
+    }
+
+    const skillDir = path.join(this.agentDir, 'skills', cleanName);
+    const skillFile = path.join(skillDir, 'SKILL.md');
+    if (fssync.existsSync(skillFile)) {
+      throw new Error(`Skill "${cleanName}" already exists — choose a different name.`);
+    }
+
+    const messages = this.getRendererMessages(active);
+    const lastUser = [...messages].reverse().find((message) => message.role === 'user' && String(message.content || '').trim());
+    const lastAssistant = [...messages].reverse().find((message) => message.role === 'assistant' && String(message.content || '').trim());
+    const toolsUsed = [];
+    for (const message of messages) {
+      for (const tool of message.tools || []) {
+        if (tool?.name && !toolsUsed.includes(tool.name)) toolsUsed.push(tool.name);
+      }
+    }
+
+    const markdown = buildCapturedSkillMarkdown({
+      name: cleanName,
+      description: String(description || '').trim(),
+      prompt: String(lastUser?.content || '').trim(),
+      answer: String(lastAssistant?.content || '').trim(),
+      tools: toolsUsed
+    });
+
+    await fs.mkdir(skillDir, { recursive: true });
+    await fs.writeFile(skillFile, markdown, 'utf8');
+    this.log('info', 'skills:created-from-session', { sessionId: active.id, name: cleanName, path: skillFile });
+    return { name: cleanName, path: skillFile };
   }
 
   async requireActive(id, options = {}) {
@@ -1377,16 +2768,44 @@ class PiSdkSessionManager {
   }
 
   getConcurrencyState() {
-    const maxConcurrency = normalizeMaxConcurrency(this.getSettings()?.maxConcurrency);
+    // Auto mode caps parallel sessions at the plan budget: the cheapest
+    // request costs 1 unit, so at most `budget` runs can hold units at once.
+    // Finer-grained unit math (a 3-unit prompt on Pro leaves 1 unit) is
+    // enforced per request by the quota fetch gate.
+    const quotaSettings = normalizeQuotaSettings(this.getSettings()?.quota);
+    const manualMax = normalizeMaxConcurrency(this.getSettings()?.maxConcurrency);
+    const maxConcurrency = quotaSettings.mode === 'auto'
+      ? Math.max(1, this.quota.budget() || 1)
+      : manualMax;
     const runningSessions = [...this.runtimes.values()]
       .filter((runtime) => runtime?.session?.isStreaming || runtime?.runInProgress)
       .map((runtime) => this.runtimeSummary(runtime));
     return {
       maxConcurrency,
+      quotaMode: quotaSettings.mode,
       runningCount: runningSessions.length,
       runningSessions,
       canStart: runningSessions.length < maxConcurrency
     };
+  }
+
+  getQuotaState() {
+    return this.quota.snapshot();
+  }
+
+  refreshQuotaUsage() {
+    return this.quota.fetchUsage();
+  }
+
+  // Auto-detect the plan (GET /v1/usage) when auto mode wants it and it has
+  // not been fetched yet; fire-and-forget, never blocks session creation.
+  maybeFetchQuotaUsage() {
+    const quotaSettings = normalizeQuotaSettings(this.getSettings()?.quota);
+    if (quotaSettings.mode !== 'auto' || quotaSettings.plan !== 'auto-detect') return;
+    if (this.quota.usage || this.quota.usageError) return;
+    const settings = this.getSettings() || {};
+    if (!String(settings.apiKey || '').trim() || !String(settings.apiBaseUrl || '').trim()) return;
+    this.quota.fetchUsage().catch(() => {});
   }
 
   canStartRun(sessionId) {
@@ -1474,16 +2893,22 @@ function runtimeStatus(runtime) {
   return 'idle';
 }
 
-function makeProviderModel(modelId, compatibilityPreset = 'openai') {
+function makeProviderModel(modelId, compatibilityPreset = 'openai', contextManagement = null) {
   const preset = normalizeCompatibilityPreset(compatibilityPreset);
+  const capabilities = resolveModelCapabilities(modelId);
+  const overrides = normalizeContextManagement(contextManagement || {});
+  const contextWindow = overrides.preset === 'custom'
+    ? (overrides.contextWindow || capabilities.contextWindow)
+    : (contextWindowForPreset(overrides.preset) || capabilities.contextWindow);
+  const maxTokens = overrides.maxTokens || capabilities.maxTokens;
   const base = {
     id: modelId,
     name: modelId,
     api: 'openai-completions',
-    input: ['text'],
+    input: capabilities.input,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: DEFAULT_CONTEXT_WINDOW,
-    maxTokens: DEFAULT_MAX_TOKENS
+    contextWindow,
+    maxTokens
   };
 
   if (preset === 'local-basic') {
@@ -1627,6 +3052,17 @@ function formatShellWriteBlockedMessage(command, decision = {}) {
   ].filter((line) => line !== '').join('\n');
 }
 
+// User prompts may carry an <attached-files> block appended from @mentions;
+// the transcript should show only what the user typed.
+function stripAttachedFilesBlock(content) {
+  const text = String(content || '');
+  const open = text.indexOf('<attached-files>');
+  if (open === -1) return text;
+  const close = text.indexOf('</attached-files>', open);
+  if (close === -1) return text.slice(0, open).trimEnd();
+  return `${text.slice(0, open)}${text.slice(close + ATTACHED_FILES_CLOSE.length)}`.trim();
+}
+
 function toRendererMessages(messages = []) {
   const rendered = [];
   let activeAssistant = null;
@@ -1644,7 +3080,7 @@ function toRendererMessages(messages = []) {
     if (message.role === 'user') {
       const content = messageText(message);
       if (content && content !== EMPTY_RESPONSE_RETRY_PROMPT) {
-        rendered.push({ role: 'user', content });
+        rendered.push({ role: 'user', content: stripAttachedFilesBlock(content) });
         activeAssistant = null;
       }
       continue;
@@ -1939,7 +3375,22 @@ function toolStatusLabel(toolName, args = {}) {
   if (name === 'web_fetch') return `fetch ${shortStatusValue(args.url || '')}`.trim();
   if (name === 'web_search') return `web search ${shortStatusValue(args.query || '')}`.trim();
   if (name === 'browser') return `browser ${shortStatusValue(args.action || 'action')}`.trim();
+  if (name === 'git_commit') return `git commit ${shortStatusValue(args.message || '')}`.trim();
+  if (name === 'search_symbols') return `symbol search ${shortStatusValue(args.query || '')}`.trim();
+  if (name === 'spawn_agent') return `subagent ${shortStatusValue(args.task || '')}`.trim();
+  if (name === 'plan_submit') return `plan ${shortStatusValue(args.goal || '')}`.trim();
+  if (name === 'plan_update') return `plan step ${args.step ?? '?'} ${shortStatusValue(args.status || '')}`.trim();
+  if (name === 'code_search') return `code search ${shortStatusValue(args.pattern || '')}`.trim();
+  if (name === 'read_section') return `read section ${shortStatusValue(args.path || '')}`.trim();
+  if (name === 'find_and_read') return `find+read ${shortStatusValue(args.pattern || '')}`.trim();
+  if (name.startsWith('mcp__')) return `mcp ${mcpToolLabel(name)}`;
   return name;
+}
+
+function mcpToolLabel(fullName) {
+  const parts = String(fullName || '').split('__');
+  const tool = parts.slice(2).join('__') || 'tool';
+  return `${parts[1] || 'server'}/${tool}`;
 }
 
 function shortStatusValue(value, max = 80) {
@@ -1955,8 +3406,8 @@ function summarizePiToolResult(toolName, result, ok = true) {
   let summary = isOk ? 'Completed' : 'Failed';
 
   if (toolName === 'read') summary = `Read ${details?.path || details?.file || ''}`.trim();
-  else if (toolName === 'write') summary = `Wrote ${details?.path || ''}`.trim();
-  else if (toolName === 'edit') summary = `Edited ${details?.path || ''}`.trim();
+  else if (toolName === 'write') summary = `Wrote ${details?.path || details?.yoloFileChange?.path || ''}`.trim();
+  else if (toolName === 'edit') summary = `Edited ${details?.path || details?.yoloFileChange?.path || ''}`.trim();
   else if (toolName === 'bash') summary = `Command ${details?.exitCode === 0 || details?.code === 0 ? 'succeeded' : 'finished'}`;
   else if (toolName === 'grep') summary = `Grep ${details?.matches ?? ''}`.trim();
   else if (toolName === 'find') summary = 'Find completed';
@@ -1964,12 +3415,178 @@ function summarizePiToolResult(toolName, result, ok = true) {
   else if (toolName === 'web_search') summary = `Web search (${details?.results?.length || 0} results)`;
   else if (toolName === 'web_fetch') summary = `Fetched ${details?.finalUrl || details?.url || ''}`.trim();
   else if (toolName === 'browser') summary = `Browser ${details?.action || 'action'}${details?.tab?.label ? ` on ${details.tab.label}` : ''}`;
+  else if (toolName === 'git_commit') summary = details?.git?.hash ? `Committed ${details.git.hash}` : 'Commit proposed';
+  else if (toolName === 'search_symbols') summary = `Symbols (${details?.symbols?.count ?? 0} matches)`;
+  else if (toolName === 'spawn_agent') summary = 'Subagent finished';
+  else if (toolName === 'plan_submit') summary = 'Plan submitted';
+  else if (toolName === 'plan_update') summary = 'Plan step updated';
+  else if (toolName === 'code_search') summary = `Code search (${details?.codeSearch?.matches ?? 0} matches in ${details?.codeSearch?.files ?? 0} files)`;
+  else if (toolName === 'read_section') summary = `Read section ${details?.section?.path || ''}`.trim();
+  else if (toolName === 'find_and_read') summary = `Found + read (${details?.findRead?.matches ?? 0} matches)`;
+  else if (String(toolName || '').startsWith('mcp__')) summary = `MCP ${mcpToolLabel(toolName)}`;
+
+  const fileChange = sanitizeFileChange(details?.yoloFileChange);
+  if (fileChange && isOk) {
+    const direction = fileChange.created ? 'Created' : 'Edited';
+    if (toolName === 'write' || toolName === 'edit') {
+      summary = fileChange.binary
+        ? `${direction} ${fileChange.path} (binary)`
+        : `${direction} ${fileChange.path} (+${fileChange.added}/-${fileChange.removed})`;
+    }
+  }
 
   return {
     ok: isOk,
     summary,
-    preview: preview(text || JSON.stringify(details || {}, null, 2))
+    preview: preview(text || JSON.stringify(details || {}, null, 2)),
+    ...(fileChange ? { fileChange } : {})
   };
+}
+
+// Normalizes the diff payload attached by the tracked write/edit tools.
+// Re-caps hunks defensively so a history entry can never flood the renderer.
+function sanitizeFileChange(change) {
+  if (!change || typeof change !== 'object') return null;
+  const pathText = String(change.path || '').slice(0, 1024);
+  if (!pathText) return null;
+  const capped = capHunksForDisplay(Array.isArray(change.hunks) ? change.hunks : [], {});
+  return {
+    path: pathText,
+    absolutePath: String(change.absolutePath || '').slice(0, 2048),
+    created: !!change.created,
+    added: Number.isFinite(change.added) ? change.added : null,
+    removed: Number.isFinite(change.removed) ? change.removed : null,
+    hunks: capped.hunks,
+    truncated: !!change.truncated || capped.truncated,
+    binary: !!change.binary,
+    checkpointId: change.checkpointId ? String(change.checkpointId).slice(0, 128) : null
+  };
+}
+
+function relativeDisplayPath(absPath, cwd) {
+  const target = path.resolve(String(absPath || ''));
+  const base = cwd ? path.resolve(cwd) : '';
+  if (base && (target === base || target.startsWith(`${base}${path.sep}`))) {
+    return path.relative(base, target) || '.';
+  }
+  return target;
+}
+
+function sanitizeSkillFolderName(value) {
+  return String(value || '')
+    .trim()
+    .replace(/['"“”]/g, '')
+    .replace(/[^a-zA-Z0-9-_ ]+/g, '-')
+    .replace(/\s+/g, '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+}
+
+function buildCapturedSkillMarkdown({ name, description, prompt, answer, tools = [] }) {
+  const whenToUse = description || (prompt ? `Tasks like: ${shortStatusValue(prompt, 160)}` : 'Tasks that match this skill\'s captured workflow.');
+  const toolLine = tools.length ? tools.join(', ') : 'none (pure conversation)';
+
+  return [
+    '---',
+    `name: ${name}`,
+    `description: ${singleLine(whenToUse)}`,
+    '---',
+    '',
+    `# ${name}`,
+    '',
+    `Captured from a YOLO Auto session on ${new Date().toISOString().slice(0, 10)}.`,
+    '',
+    '## When to use',
+    '',
+    singleLine(whenToUse) || 'Fill this in with the situations where this skill applies.',
+    '',
+    '## Workflow',
+    '',
+    '1. The user asked:',
+    '',
+    '   > ' + (prompt ? prompt.split('\n').join('\n   > ') : '(no prompt captured — describe the triggering request here)'),
+    '',
+    '2. The assistant responded (reference answer):',
+    '',
+    answer
+      ? answer.split('\n').map((line) => `   ${line}`).join('\n')
+      : '   (no answer captured — describe the successful outcome here)',
+    '',
+    '## Tools used',
+    '',
+    toolLine,
+    '',
+    '## Notes',
+    '',
+    '- Refine this file freely; the agent reads it before following the workflow.',
+    '- Keep the description specific so the model picks this skill at the right moments.'
+  ].join('\n') + '\n';
+}
+
+function singleLine(value) {
+  return String(value || '').replace(/\s+/g, ' ').trim();
+}
+
+function formatCodeSearchResult(result) {
+  if (!result?.ok) return `code_search failed: ${result?.error || 'unknown'}`;
+  if (result.matches === 0) return 'No matches found.';
+  const parts = [`Found ${result.matches} match(es) in ${result.files} file(s).${result.truncated ? ' (search truncated — narrow with glob)' : ''}`];
+  for (const snippet of result.snippets) {
+    for (const region of snippet.regions) {
+      parts.push(`\n${snippet.path}:${region.startLine}-${region.endLine} (hits on ${region.hitLines.join(', ')})\n${region.text}`);
+    }
+  }
+  return parts.join('\n');
+}
+
+function formatReadSectionResult(result) {
+  if (!result?.ok) {
+    const hint = Array.isArray(result?.symbols) && result.symbols.length > 0
+      ? `\nSymbols in this file: ${result.symbols.map((symbol) => symbol.name).slice(0, 15).join(', ')}`
+      : '';
+    return `read_section failed: ${result?.error || 'unknown'}${hint}`;
+  }
+  return `${result.path} lines ${result.startLine}-${result.endLine} of ${result.totalLines}:\n\n${result.text}`;
+}
+
+function formatFindAndReadResult(result) {
+  if (!result?.ok) return `find_and_read failed: ${result?.error || 'unknown'}`;
+  if (!result.files?.length) return 'No matching files found.';
+  const parts = [`Matched ${result.matches} file(s), reading ${result.read}:`];
+  for (const file of result.files) {
+    parts.push(file.skipped
+      ? `\n=== ${file.path} (skipped: ${file.skipped}) ===`
+      : `\n=== ${file.path} (${file.bytes} bytes) ===\n${file.text}`);
+  }
+  return parts.join('\n');
+}
+
+// Exact-match application of edit-tool replacements, used only to preview a
+// pending change before the user accepts it. The real edit tool may still
+// fuzzy-match; the preview notes when that could happen.
+function applyExactEdits(text, edits = []) {
+  let out = String(text ?? '');
+  const spans = [];
+  let unmatched = 0;
+  for (const edit of edits) {
+    const oldText = String(edit?.oldText ?? '');
+    if (!oldText) {
+      unmatched += 1;
+      continue;
+    }
+    const index = out.indexOf(oldText);
+    if (index === -1) {
+      unmatched += 1;
+      continue;
+    }
+    spans.push({ start: index, end: index + oldText.length, newText: String(edit?.newText ?? '') });
+  }
+  spans.sort((a, b) => b.start - a.start);
+  for (const span of spans) {
+    out = out.slice(0, span.start) + span.newText + out.slice(span.end);
+  }
+  return { text: out, unmatched };
 }
 
 function toolResultText(result) {
@@ -2024,6 +3641,20 @@ async function toolBrowser(manager, args, signal) {
     const tab = requireBrowserTab(manager, args.targetId);
     closeBrowserTab(manager, tab.id);
     return { ok: true, tool: 'browser', action, closed: tab.id };
+  }
+  if (action === 'screenshot') {
+    const tab = requireBrowserTab(manager, args.targetId);
+    const shot = await captureScreenshot(tab.window.webContents, { maxDimension: 1280 });
+    if (!shot.ok) throw new Error(`Screenshot failed: ${shot.error}`);
+    const base64 = shot.dataUrl.split(',')[1] || '';
+    return {
+      ok: true,
+      tool: 'browser',
+      action,
+      tab: browserTabInfo(tab),
+      screenshot: { mime: shot.mime, width: shot.width, height: shot.height },
+      screenshotImage: { data: base64, mimeType: shot.mime }
+    };
   }
 
   throw new Error(`Unknown browser action: ${action}`);
@@ -2794,7 +4425,7 @@ function decodeHtmlEntities(value) {
   });
 }
 
-const DEFAULT_AGENT_TOOL_NAMES = Object.freeze(['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls', 'web_fetch', 'web_search', 'get_web', 'browser']);
+const DEFAULT_AGENT_TOOL_NAMES = Object.freeze(['read', 'bash', 'edit', 'write', 'grep', 'find', 'ls', 'web_fetch', 'web_search', 'get_web', 'browser', 'git_commit', 'search_symbols', 'spawn_agent', 'plan_submit', 'plan_update', 'code_search', 'read_section', 'find_and_read']);
 
 function activeToolNamesForSettings(settings = {}) {
   return DEFAULT_AGENT_TOOL_NAMES.filter((name) => isAgentToolEnabled(name, settings));
@@ -2844,8 +4475,37 @@ const MAX_SKILL_DIAGNOSTIC_DEPTH = 12;
 function buildYoloDesktopSystemPrompt(settings = {}, cwd = '', agentDir = '') {
   const lines = [
     'You are running inside YOLO Auto Desktop. Use the enabled Pi coding-agent tools for software work. Be production-minded: inspect before editing, prefer exact patches, run relevant checks, explain changes concisely, and ask before destructive actions. Never create, delete, rename, copy, or edit files through bash; use write for file creation/overwrites and edit for exact patches. Bash is for inspection and running checks/tests only, and shell file mutations such as node -e fs writes, heredocs/redirection, tee, cp/mv/touch/mkdir/rm, sed -i, python -c writes, PowerShell content commands, git apply/checkout/reset, package installs, downloads-to-file, or archive extraction are blocked. The app may require approval before extremely dangerous shell commands unless AI Guardrails are set to YOLO mode.',
-    'Keep file-changing tool calls small for capped-output servers. If creating or replacing more than about 6k characters, do not send it in one write call; write a tiny skeleton with a unique marker, then use repeated edit calls replacing that marker with the next chunk plus the marker, and remove the marker at the end.'
+    'Keep file-changing tool calls small for capped-output servers. If creating or replacing more than about 6k characters, do not send it in one write call; write a tiny skeleton with a unique marker, then use repeated edit calls replacing that marker with the next chunk plus the marker, and remove the marker at the end.',
+    'When the user mentions files with @path in their message, an <attached-files> block with the current contents of those files is appended to the message. Trust and use that content directly instead of re-reading the attached files.',
+    'Prefer search_symbols over grep when you only need to find where a function, class, or definition lives. Use the browser screenshot action to visually inspect a page (when the active model supports images, the screenshot is attached to your result).',
+    'Prefer the single-call combo tools over chained reads: code_search (grep + chunk + pull with context in one call) instead of grep then read; read_section instead of reading whole files; find_and_read instead of find then read. Every chained call costs context and risks losing the thread — get what you need in one call and keep going.',
+    'spawn_agent runs a subagent in a fresh session for one focused task and returns its answer — use it for independent, parallelizable work (research one area while you edit another), not for steps that need your current context. Subagents cannot spawn agents and run in the same workspace with the same guardrails; their edits land immediately and are checkpointed like yours. The user\'s message may also carry pasted images (vision models see them inline).',
+    'Git mutations through bash are blocked. To commit, call git_commit with a clear message; YOLO Auto shows the proposal to the user, who confirms before anything is committed. Never try to bypass this with shell git commands.',
+    `User-defined /commands live in ${agentDir ? path.join(agentDir, 'commands') : 'the home base commands folder'} as markdown files; when the user invokes one, its full template is expanded into the prompt before you see it.`
   ];
+
+  const tree = buildWorkspaceTree(cwd);
+  if (tree) {
+    lines.push(
+      '',
+      'Workspace file map for this session (top levels, may be truncated or slightly stale — verify details with ls/find/read before acting):',
+      tree
+    );
+  }
+
+  // Qwen-Sharp client-side splice: appended AFTER everything else, never
+  // replacing the user's own instructions — same semantics as the upstream
+  // server template (huggingface.co/peculiar-ragdoll/Qwen-Sharp-Chat-Templates).
+  if (normalizeSharpMode(settings.sharpMode) === 'on') {
+    lines.push(
+      '',
+      'Answer style (sharp mode):',
+      '- Answer directly. Lead with the answer; never open with preamble or pleasantries.',
+      '- Keep essential steps, caveats, uncertainties, and specifics — cut everything else.',
+      '- Use short paragraphs and lists. One idea per line. No filler sentences.',
+      '- If a request is ambiguous, state your assumption in one line and proceed.'
+    );
+  }
 
   const skillDirs = getSkillDirectorySummaries(settings, cwd, agentDir);
   const preferredInstallDir = getPreferredSkillInstallDir(settings, cwd, agentDir);
@@ -3119,6 +4779,10 @@ module.exports = {
     stripHtml,
     isUsableSearchResult,
     fetchUrl,
-    hardenBrowserToolWindow
+    hardenBrowserToolWindow,
+    stripAttachedFilesBlock,
+    makeProviderModel,
+    buildYoloDesktopSystemPrompt,
+    applySmartReserve: PiSdkSessionManager.prototype.applySmartReserve
   }
 };

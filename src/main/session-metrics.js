@@ -1,6 +1,8 @@
 const fs = require('node:fs');
 
-const DEFAULT_CONTEXT_WINDOW = 128_000;
+// Keep in sync with DEFAULT_CONTEXT_WINDOW in settings.js and
+// pi-sdk-session-manager.js (131_072).
+const DEFAULT_CONTEXT_WINDOW = 131_072;
 const DEFAULT_COMPACTION_SETTINGS = Object.freeze({
   enabled: true,
   reserveTokens: 32_000,
@@ -160,9 +162,32 @@ function withStatus(metrics, options = {}) {
     message: String(options.message || next.status?.message || ''),
     updatedAt: options.updatedAt || next.status?.updatedAt || new Date().toISOString()
   };
+  next.cache = computeCacheMetrics(next.usage);
   if (options.compaction) next.compaction = { ...next.compaction, ...normalizeCompactionSnapshot(options.compaction) };
   if (options.contextStatus && next.context.status !== 'known') next.context.status = options.contextStatus;
   return next;
+}
+
+// Prompt-cache picture for the session. `hitRatio` is the fraction of all
+// prompt tokens the provider served from cache; `reported` distinguishes
+// "endpoint does not report cached tokens" (false) from "no usage yet"
+// (null), so the UI can show "—" instead of a misleading 0%.
+function computeCacheMetrics(usage = {}) {
+  const read = normalizeNumber(usage.cacheRead);
+  const write = normalizeNumber(usage.cacheWrite);
+  const uncached = normalizeNumber(usage.input);
+  const promptTokens = read + write + uncached;
+  if (promptTokens <= 0) {
+    return { read, write, uncached, promptTokens: 0, hitRatio: null, reported: null };
+  }
+  return {
+    read,
+    write,
+    uncached,
+    promptTokens,
+    hitRatio: read / promptTokens,
+    reported: read + write > 0
+  };
 }
 
 function normalizeContextUsage(contextUsage, fallbackWindow = DEFAULT_CONTEXT_WINDOW) {
@@ -233,8 +258,14 @@ function formatSessionMetrics(metrics = emptySessionMetrics()) {
     `Tokens: ${formatTokenCount(usage.total)} (${formatTokenCount(usage.input)} input, ${formatTokenCount(usage.output)} output, ${formatTokenCount(usage.cacheRead)} cache read, ${formatTokenCount(usage.cacheWrite)} cache write)`,
     `Cost: $${Number(usage.cost || 0).toFixed(4)}`
   ];
+  const cache = metrics.cache || computeCacheMetrics(usage);
+  if (cache.hitRatio !== null && cache.reported) {
+    lines.push(`Cache: ${Math.round(cache.hitRatio * 100)}% of prompt tokens served from cache (${formatTokenCount(cache.read)} read · ${formatTokenCount(cache.write)} written · ${formatTokenCount(cache.uncached)} uncached)`);
+  } else if (cache.reported === false) {
+    lines.push('Cache: — (endpoint reports no cached tokens)');
+  }
   if (metrics.compaction?.lastCompactedAt) {
-    lines.push(`Last compaction: ${metrics.compaction.lastCompactedAt}${metrics.compaction.lastTokensBefore ? ` (${formatTokenCount(metrics.compaction.lastTokensBefore)} before)` : ''}`);
+    lines.push(`Last compaction: ${metrics.compaction.lastCompactedAt}${metrics.compaction.lastTokensBefore ? ` (${formatTokenCount(metrics.compaction.lastTokensBefore)} before)` : ''} — the next request rebuilds the cache prefix`);
   }
   return lines;
 }
@@ -315,6 +346,7 @@ module.exports = {
   metricsFromMessages,
   metricsFromSessionEntries,
   metricsFromSessionFile,
+  computeCacheMetrics,
   formatSessionMetrics,
   formatContextUsage,
   formatTokenCount
