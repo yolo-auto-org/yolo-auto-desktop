@@ -34,6 +34,37 @@ function escapeRegExp(text) {
 
 function resolveShell(shellPath) {
   if (shellPath) return shellPath;
+  if (process.platform === 'win32') {
+    // The completion-marker protocol needs a real shell with printf; on
+    // Windows that means Git Bash (or any bash on PATH). Same resolution
+    // order the Pi SDK uses for its bash tool. Returns null when no bash
+    // exists — the session then degrades to an immediate exit instead of
+    // spawning a nonexistent /bin/sh.
+    if (process.env.SHELL) return process.env.SHELL;
+    const candidates = [];
+    const programFiles = process.env.ProgramFiles;
+    if (programFiles) candidates.push(path.join(programFiles, 'Git', 'bin', 'bash.exe'));
+    const programFilesX86 = process.env['ProgramFiles(x86)'];
+    if (programFilesX86) candidates.push(path.join(programFilesX86, 'Git', 'bin', 'bash.exe'));
+    for (const candidate of candidates) {
+      try {
+        if (fsSync.existsSync(candidate)) return candidate;
+      } catch {
+        // Ignore fs errors and fall through to the next candidate.
+      }
+    }
+    try {
+      const { spawnSync } = require('node:child_process');
+      const result = spawnSync('where', ['bash.exe'], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+      if (result.status === 0 && result.stdout) {
+        const first = result.stdout.trim().split(/\r?\n/)[0];
+        if (first && fsSync.existsSync(first)) return first;
+      }
+    } catch {
+      // Ignore lookup failures.
+    }
+    return null;
+  }
   if (process.env.SHELL) return process.env.SHELL;
   for (const candidate of SHELL_FALLBACKS) {
     try {
@@ -171,6 +202,12 @@ class ShellSession {
 
   _spawn() {
     let child;
+    if (!this._shell) {
+      // No usable shell on this platform (e.g. Windows without Git Bash):
+      // degrade to an immediately-dead session instead of crashing.
+      this._onChildGone(-1);
+      return;
+    }
     try {
       child = spawn(this._shell, shellArgsFor(this._shell), {
         cwd: this._cwd,

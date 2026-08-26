@@ -108,10 +108,17 @@ async function testCwdPersistence(session, tempRoot) {
   assert.equal(cd.exitCode, 0);
   const pwd = await withTimeout(session.runCommand('pwd'), STEP_TIMEOUT_MS, 'pwd after cd');
   assert.equal(pwd.exitCode, 0);
-  const expected = path.join(tempRoot, 'sub');
+  // Path display is OS-native (Git Bash prints /c/... on Windows, POSIX
+  // shells print /tmp/...), so compare the trailing segments instead of the
+  // full string: the session must be inside <tempRoot>/sub.
+  const lines = pwd.output.split(/\r?\n/).map((l) => l.replace(/^§\s*/, '').trim());
+  const cwdLine = lines.find((l) => {
+    const segments = l.split(/[\\/]+/).filter(Boolean);
+    return segments.length >= 2 && segments[segments.length - 1] === 'sub' && segments[segments.length - 2] === path.basename(tempRoot);
+  });
   assert.ok(
-    pwd.output.includes(expected),
-    `pwd should preserve cwd across runCommand calls, expected ${expected} in ${JSON.stringify(pwd.output)}`
+    cwdLine,
+    `pwd should preserve cwd across runCommand calls, expected .../${path.basename(tempRoot)}/sub in ${JSON.stringify(pwd.output)}`
   );
 }
 

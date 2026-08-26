@@ -716,7 +716,8 @@ function normalizeRun({ results, events, requests, privateFetchHits }) {
         name: event.name,
         ok: event.result?.ok,
         // Commit hashes are random per run — pin them for the fixture.
-        summary: String(event.result?.summary || '').replace(/Committed [0-9a-f]{7,40}/, 'Committed <hash>'),
+        // Path separators are OS-native (backslashes on Windows) — pin them too.
+        summary: String(event.result?.summary || '').replace(/Committed [0-9a-f]{7,40}/, 'Committed <hash>').replace(/\\/g, '/'),
         ...(event.result?.fileChange ? { fileChange: normalizeFileChange(event.result.fileChange) } : {})
       }))),
     assistantContents,
@@ -726,7 +727,8 @@ function normalizeRun({ results, events, requests, privateFetchHits }) {
 
 function normalizeFileChange(change) {
   return {
-    path: change.path,
+    // Display paths are OS-native (backslashes on Windows); pin them for the fixture.
+    path: String(change.path || '').replace(/\\/g, '/'),
     created: change.created,
     added: change.added,
     removed: change.removed,
