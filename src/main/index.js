@@ -6,11 +6,14 @@ const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron');
 const { APP_ID, getAppIcon } = require('./app-icon');
 const { setupAutoUpdates, checkForUpdates, getUpdateStatus } = require('./auto-updater');
-const { loadSettings, saveSettings, normalizeCompatibilityPreset, normalizeGuardrails, normalizeMaxConcurrency, normalizeCompactionSettings, normalizeToolSettings, isKnownToolName, TOOL_DEFINITIONS } = require('./settings');
+const { loadSettings, saveSettings, normalizeCompatibilityPreset, normalizeGuardrails, normalizeMaxConcurrency, normalizeCompactionSettings, normalizeContextManagement, normalizeSharpMode, normalizeSmartContext, normalizeEditReviewMode, normalizeToolSettings, isKnownToolName, TOOL_DEFINITIONS } = require('./settings');
+const { normalizeQuotaSettings } = require('./quota');
 const { createLogger } = require('./logger');
 const { ensureHomeBase, getHomeWorkspacePath } = require('./home-base');
 const { THINKING_LEVELS, normalizeThinkingLevel } = require('./thinking-levels');
 const { PiSdkSessionManager } = require('./pi-sdk-session-manager');
+const { ShellSession } = require('./shell-session');
+const { listDir, readWorkspaceFile } = require('./explorer');
 const {
   validatePlainObject,
   validateString,
@@ -38,6 +41,7 @@ let workspaceRoot = '';
 let activeSessionId = '';
 let sessionManager;
 let logger = () => {};
+const terminalSessions = new Map();
 
 function installSafeConsoleGuards() {
   for (const method of ['log', 'info', 'warn', 'error']) {
@@ -182,7 +186,12 @@ function publicSettings() {
     thinkingLevel: normalizeThinkingLevel(settings.thinkingLevel),
     compatibilityPreset: normalizeCompatibilityPreset(settings.compatibilityPreset),
     maxConcurrency: normalizeMaxConcurrency(settings.maxConcurrency),
+    quota: normalizeQuotaSettings(settings.quota),
     guardrails: normalizeGuardrails(settings.guardrails),
+    editReview: normalizeEditReviewMode(settings.editReview),
+    sharpMode: normalizeSharpMode(settings.sharpMode),
+    smartContext: normalizeSmartContext(settings.smartContext),
+    contextManagement: normalizeContextManagement(settings.contextManagement),
     tools: normalizeToolSettings(settings.tools),
     compaction: normalizeCompactionSettings(settings.compaction),
     toolDefinitions: TOOL_DEFINITIONS,
@@ -200,6 +209,7 @@ function saveAppSettings(patch = {}) {
     thinkingLevel: normalizeThinkingLevel(settings.thinkingLevel),
     compatibilityPreset: normalizeCompatibilityPreset(settings.compatibilityPreset),
     maxConcurrency: normalizeMaxConcurrency(settings.maxConcurrency),
+    quota: normalizeQuotaSettings(settings.quota),
     guardrails: normalizeGuardrails(settings.guardrails),
     tools: normalizeToolSettings(settings.tools),
     compaction: normalizeCompactionSettings(settings.compaction),
@@ -240,6 +250,100 @@ async function requestCommandApproval({ command, reason, rule, source, cwd, sess
   const approved = result.response === 1;
   logger(approved ? 'warn' : 'info', approved ? 'guardrails:approved' : 'guardrails:denied', { source, rule, sessionId });
   return approved;
+}
+
+async function requestCheckpointRestoreApproval({ fileCount, createdCount, conflicts = [], singleFile = false } = {}) {
+  const conflictLines = conflicts.length > 0
+    ? [
+      '',
+      '⚠ These files were changed outside YOLO Auto since that run — restoring will overwrite those changes:',
+      ...conflicts.slice(0, 8).map((conflict) => `- ${conflict.path || conflict.absolutePath} (${conflict.reason})`)
+    ]
+    : [];
+  const detail = singleFile
+    ? 'This file will be replaced with its content from before the agent edit.'
+    : [
+      `${fileCount} file(s) will be restored to their state before that agent run.`,
+      `${createdCount} file(s) created by the agent will be deleted.`,
+      'Any edits made after that point (by you or the agent) to those files will be lost.',
+      ...conflictLines
+    ].join('\n');
+
+  logger('warn', 'checkpoints:restore-approval-requested', { fileCount, createdCount, singleFile });
+
+  const options = {
+    type: 'warning',
+    title: 'Restore checkpoint',
+    message: singleFile ? 'Revert this file?' : 'Restore this checkpoint?',
+    detail,
+    buttons: ['Cancel', 'Restore'],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true
+  };
+  const result = mainWindow
+    ? await dialog.showMessageBox(mainWindow, options)
+    : await dialog.showMessageBox(options);
+  return result.response === 1;
+}
+
+async function requestGitCommitApproval({ message, files, cwd } = {}) {
+  const detail = [
+    cwd ? `Folder: ${cwd}` : '',
+    `Files: ${files}`,
+    '',
+    String(message || '')
+  ].filter((line, index) => line || index === 3).join('\n');
+
+  logger('warn', 'git:commit-approval-requested', { files, message: String(message || '') });
+
+  const options = {
+    type: 'warning',
+    title: 'Git commit proposal',
+    message: 'Let the agent commit these changes?',
+    detail,
+    buttons: ['Cancel', 'Commit'],
+    defaultId: 0,
+    cancelId: 0,
+    noLink: true
+  };
+  const result = mainWindow
+    ? await dialog.showMessageBox(mainWindow, options)
+    : await dialog.showMessageBox(options);
+  const approved = result.response === 1;
+  logger(approved ? 'info' : 'warn', approved ? 'git:commit-approved' : 'git:commit-declined', { files });
+  return approved;
+}
+
+// One terminal session per id (the UI uses a single 'main' panel). It is a
+// long-lived login shell, not a full PTY: great for running commands and
+// reading output, not for ncurses apps.
+function ensureTerminalSession(id) {
+  const key = String(id || 'main');
+  let session = terminalSessions.get(key);
+  if (!session || !session.alive) {
+    session = new ShellSession({
+      cwd: workspaceRoot || homeBaseRoot || process.cwd(),
+      onOutput: (chunk) => {
+        sendRendererEvent('terminal:event', { type: 'output', terminalId: key, chunk });
+      },
+      onExit: (code) => {
+        sendRendererEvent('terminal:event', { type: 'exit', terminalId: key, code });
+        terminalSessions.delete(key);
+      }
+    });
+    terminalSessions.set(key, session);
+  }
+  return session;
+}
+
+function disposeTerminalSessions() {
+  for (const [key, session] of [...terminalSessions]) {
+    try {
+      session.dispose();
+    } catch {}
+    terminalSessions.delete(key);
+  }
 }
 
 async function activeSessionPayload() {
@@ -284,6 +388,9 @@ function setupIpc() {
       thinkingLevel: normalizeThinkingLevel(safeSettings.thinkingLevel, settings.thinkingLevel),
       compatibilityPreset: normalizeCompatibilityPreset(safeSettings.compatibilityPreset, settings.compatibilityPreset),
       maxConcurrency: normalizeMaxConcurrency(safeSettings.maxConcurrency, settings.maxConcurrency),
+      quota: safeSettings.quota === undefined
+        ? normalizeQuotaSettings(settings.quota)
+        : normalizeQuotaSettings(safeSettings.quota),
       guardrails: normalizeGuardrails(safeSettings.guardrails, settings.guardrails),
       tools: normalizeToolSettings(safeSettings.tools, settings.tools),
       compaction: normalizeCompactionSettings(safeSettings.compaction, settings.compaction)
@@ -307,8 +414,38 @@ function setupIpc() {
 
     saveAppSettings(patch);
 
+    // A new endpoint or key changes the project behind the unit budget —
+    // re-detect the plan when either changed and auto mode is active.
+    const endpointChanged = patch.apiBaseUrl !== String(settings.apiBaseUrl || '').trim();
+    const quotaModeChanged = patch.quota?.mode !== normalizeQuotaSettings(settings.quota).mode;
+    if (patch.quota?.mode === 'auto' && (endpointChanged || quotaModeChanged)) {
+      sessionManager.quota.usage = null;
+      sessionManager.quota.usageError = null;
+      sessionManager.maybeFetchQuotaUsage();
+    }
+
     if (needsReload) await sessionManager.reloadActive();
     return publicSettings();
+  });
+
+  ipcMain.handle('quota:state', async () => {
+    sessionManager.maybeFetchQuotaUsage();
+    return sessionManager.getQuotaState();
+  });
+
+  ipcMain.handle('quota:refresh-usage', async () => {
+    sessionManager.quota.usage = null;
+    sessionManager.quota.usageError = null;
+    return sessionManager.refreshQuotaUsage();
+  });
+
+  ipcMain.handle('settings:set-edit-review', async (_event, mode) => {
+    const nextMode = normalizeEditReviewMode(validateString(mode, 'mode', { max: 32, required: true }));
+    await assertAllSessionsIdle();
+    settings = saveAppSettings({ editReview: nextMode });
+    await sessionManager.reloadActive();
+    logger('info', 'settings:edit-review', { mode: nextMode });
+    return { editReview: nextMode };
   });
 
   ipcMain.handle('settings:save-api-key', async (_event, apiKey) => {
@@ -382,8 +519,13 @@ function setupIpc() {
     const id = validateSessionIdInput(sessionId);
     if (!id) throw new Error('Session not found.');
 
+    const wasActive = activeSessionId === id;
     await sessionManager.deleteSession(id);
-    if (activeSessionId === id) activeSessionId = '';
+    if (wasActive) {
+      // Deleting the active chat lands on a fresh empty session, same as sessions:create.
+      const session = await sessionManager.createSession({ workspaceRoot });
+      activeSessionId = session.id;
+    }
     const payload = await activeSessionPayload();
     saveAppSettings({ activeSessionId: payload.activeSessionId });
     return payload;
@@ -457,13 +599,28 @@ function setupIpc() {
     return sessionManager.listSkills(id);
   });
 
-  ipcMain.handle('chat:send', async (_event, maybeSessionId, maybeUserText) => {
-    const { sessionId, text } = await parseChatArgs(maybeSessionId, maybeUserText);
-    if (!text) throw new Error('Message is empty.');
+  ipcMain.handle('skills:create-from-session', async (_event, sessionId, input) => {
+    const id = await resolveSessionId(sessionId);
+    const payload = validatePlainObject(input, 'input');
+    const name = validateSkillNameInput(payload.name);
+    const description = validateString(payload.description ?? '', 'input.description', { max: 1000 });
+    const result = await sessionManager.createSkillFromSession(id, { name, description });
+    await sessionManager.reloadActive();
+    return result;
+  });
 
-    logger('info', 'chat:send', { sessionId, chars: text.length });
+  ipcMain.handle('chat:send', async (_event, maybeSessionId, maybeUserText, maybeImages, maybeMode) => {
+    const { sessionId, text } = await parseChatArgs(maybeSessionId, maybeUserText);
+    const images = validateImageAttachments(maybeImages);
+    const mode = ['agent', 'plan'].includes(maybeMode) ? maybeMode : 'chat';
+    if (!text && images.length === 0) throw new Error('Message is empty.');
+
+    logger('info', 'chat:send', { sessionId, chars: text.length, images: images.length, mode });
     try {
-      return await sessionManager.run(sessionId, text);
+      return await sessionManager.run(sessionId, text, {
+        ...(images.length > 0 ? { images } : {}),
+        ...(mode !== 'chat' ? { mode } : {})
+      });
     } catch (error) {
       logger('error', 'chat:send:error', {
         sessionId,
@@ -496,6 +653,148 @@ function setupIpc() {
     saveAppSettings({ activeSessionId });
     return activeSessionPayload();
   });
+
+  ipcMain.handle('checkpoints:list', async (_event, sessionId) => sessionManager.listCheckpoints(await resolveSessionId(sessionId, { select: false })));
+
+  ipcMain.handle('checkpoints:restore', async (_event, sessionId, checkpointId) => {
+    const id = await resolveSessionId(sessionId, { select: false });
+    const checkpoint = validateString(checkpointId, 'checkpointId', { max: 128, required: true });
+    const checkpoints = await sessionManager.listCheckpoints(id);
+    const target = checkpoints.find((entry) => entry.id === checkpoint);
+    if (!target) throw new Error('Checkpoint not found.');
+
+    const conflicts = await sessionManager.listCheckpointConflicts(id, checkpoint);
+    const approved = await requestCheckpointRestoreApproval({
+      fileCount: target.fileCount,
+      createdCount: target.files.filter((file) => !file.existed).length,
+      conflicts
+    });
+    if (!approved) return { cancelled: true };
+
+    return sessionManager.restoreCheckpoint(id, checkpoint);
+  });
+
+  ipcMain.handle('checkpoints:revert-file', async (_event, sessionId, checkpointId, absolutePath) => {
+    const id = await resolveSessionId(sessionId, { select: false });
+    const checkpoint = validateString(checkpointId, 'checkpointId', { max: 128, required: true });
+    const filePath = validatePathInput(absolutePath, 'absolutePath');
+    if (!filePath) throw new Error('File path is empty.');
+
+    const approved = await requestCheckpointRestoreApproval({ singleFile: true });
+    if (!approved) return { cancelled: true };
+
+    return sessionManager.revertCheckpointFile(id, checkpoint, filePath);
+  });
+
+  ipcMain.handle('mcp:list', async (_event, sessionId) => {
+    const cwd = await sessionWorkspaceRoot(sessionId);
+    return sessionManager.listMcpForRenderer(cwd);
+  });
+
+  ipcMain.handle('mcp:set-enabled', async (_event, sessionId, serverName, enabled) => {
+    const id = await resolveSessionId(sessionId, { select: false });
+    const name = validateString(serverName, 'serverName', { max: 128, required: true });
+    const isEnabled = validateBoolean(enabled, 'enabled');
+    await assertAllSessionsIdle();
+
+    const { entries } = await sessionManager.setMcpEnabled(name, isEnabled, await sessionWorkspaceRoot(id));
+    saveAppSettings({ mcp: { entries } });
+    await sessionManager.reloadActive();
+    logger('info', 'mcp:set-enabled', { server: name, enabled: isEnabled });
+    const cwd = await sessionWorkspaceRoot(id);
+    return sessionManager.listMcpForRenderer(cwd);
+  });
+
+  ipcMain.handle('mcp:probe', async (_event, sessionId, serverName) => {
+    const id = await resolveSessionId(sessionId, { select: false });
+    const name = validateString(serverName, 'serverName', { max: 128, required: true });
+    const cwd = await sessionWorkspaceRoot(id);
+    return sessionManager.probeMcpServer(name, cwd);
+  });
+
+  ipcMain.handle('mcp:get-prompt', async (_event, sessionId, serverName, promptName) => {
+    const id = await resolveSessionId(sessionId, { select: false });
+    const server = validateString(serverName, 'serverName', { max: 128, required: true });
+    const prompt = validateString(promptName, 'promptName', { max: 256, required: true });
+    return sessionManager.getMcpPromptText(id, server, prompt);
+  });
+
+  ipcMain.handle('edit-review:decide', async (_event, sessionId, reviewId, decision) => {
+    const id = await resolveSessionId(sessionId, { select: false });
+    const review = validateString(reviewId, 'reviewId', { max: 128, required: true });
+    const choice = validateString(decision, 'decision', { max: 32, required: true });
+    return sessionManager.decideEditReview(id, review, choice);
+  });
+
+  ipcMain.handle('plan:decide', async (_event, sessionId, planId, decision) => {
+    const id = await resolveSessionId(sessionId, { select: false });
+    const plan = validateString(planId, 'planId', { max: 128, required: true });
+    const choice = validateString(decision, 'decision', { max: 32, required: true });
+    return sessionManager.decidePlanApproval(id, plan, choice);
+  });
+
+  ipcMain.handle('usage:insights', () => sessionManager.getUsageInsights());
+
+  ipcMain.handle('workspace:list-dir', async (_event, sessionId, relativePath) => {
+    await resolveSessionId(sessionId, { select: false });
+    const rel = validateString(relativePath, 'relativePath', { max: MAX_PATH_CHARS, allowUndefined: true });
+    return listDir(workspaceRoot || homeBaseRoot, rel);
+  });
+
+  ipcMain.handle('workspace:read-file', async (_event, sessionId, relativePath) => {
+    await resolveSessionId(sessionId, { select: false });
+    const rel = validateString(relativePath, 'relativePath', { max: MAX_PATH_CHARS, required: true });
+    return readWorkspaceFile(workspaceRoot || homeBaseRoot, rel);
+  });
+
+  ipcMain.handle('git:summary', async (_event, sessionId) => {
+    const id = await resolveSessionId(sessionId, { select: false });
+    return sessionManager.listGitSummary(id);
+  });
+
+  ipcMain.handle('commands:list', async () => {
+    const { commands, diagnostics } = await sessionManager.loadCustomCommands({ maxAgeMs: 0 });
+    return {
+      commands: commands.map((command) => ({
+        name: command.name,
+        description: command.description,
+        sourceDir: command.sourceDir
+      })),
+      diagnostics
+    };
+  });
+
+  ipcMain.handle('terminal:run', async (_event, terminalId, command) => {
+    const id = validateString(terminalId, 'terminalId', { max: 64, allowUndefined: true }) || 'main';
+    const cmd = validateString(command, 'command', { max: 20_000, required: true });
+    logger('info', 'terminal:run', { terminalId: id, chars: cmd.length });
+    try {
+      const session = ensureTerminalSession(id);
+      const result = await session.runCommand(cmd);
+      return result;
+    } catch (error) {
+      return { exitCode: -1, output: `Terminal error: ${error?.message || String(error)}` };
+    }
+  });
+
+  ipcMain.handle('terminal:dispose', async (_event, terminalId) => {
+    const id = validateString(terminalId, 'terminalId', { max: 64, allowUndefined: true }) || 'main';
+    const session = terminalSessions.get(id);
+    if (session) {
+      session.dispose();
+      terminalSessions.delete(id);
+    }
+    return { ok: true };
+  });
+}
+
+async function sessionWorkspaceRoot(sessionId) {
+  try {
+    const session = await sessionManager.getSession(await resolveSessionId(sessionId, { select: false }));
+    return session?.cwd || workspaceRoot || '';
+  } catch {
+    return workspaceRoot || '';
+  }
 }
 
 function validateSettingsInput(value) {
@@ -508,9 +807,36 @@ function validateSettingsInput(value) {
     thinkingLevel: validateString(input.thinkingLevel ?? '', 'settings.thinkingLevel', { max: 32 }),
     compatibilityPreset: validateString(input.compatibilityPreset ?? '', 'settings.compatibilityPreset', { max: 64 }),
     maxConcurrency: validateNumberLike(input.maxConcurrency, 'settings.maxConcurrency', { min: 1, max: 8 }),
+    quota: input.quota === undefined || input.quota === null ? undefined : validateQuotaInput(input.quota),
     guardrails,
+    editReview: validateString(input.editReview ?? '', 'settings.editReview', { max: 32 }),
+    sharpMode: validateString(input.sharpMode ?? '', 'settings.sharpMode', { max: 16 }),
+    smartContext: input.smartContext === undefined || input.smartContext === null ? undefined : validateBoolean(input.smartContext, 'settings.smartContext'),
+    contextManagement: validateContextManagementInput(input.contextManagement),
     tools: validateToolsInput(input.tools),
     compaction: validateCompactionInput(input.compaction)
+  };
+}
+
+function validateQuotaInput(value) {
+  const input = validatePlainObject(value, 'settings.quota');
+  const plan = ['auto-detect', 'starter', 'builder', 'pro', 'custom'].includes(input.plan)
+    ? String(input.plan)
+    : 'auto-detect';
+  return {
+    mode: input.mode === 'manual' ? 'manual' : 'auto',
+    plan,
+    customUnits: validateNumberLike(input.customUnits ?? 2, 'settings.quota.customUnits', { min: 1, max: 16 })
+  };
+}
+
+function validateContextManagementInput(value) {
+  if (value === undefined || value === null) return undefined;
+  const input = validatePlainObject(value, 'settings.contextManagement');
+  return {
+    preset: validateString(input.preset ?? '', 'settings.contextManagement.preset', { max: 16 }),
+    contextWindow: validateNumberLike(input.contextWindow, 'settings.contextManagement.contextWindow', { min: 16000, max: 2000000 }),
+    maxTokens: validateNumberLike(input.maxTokens, 'settings.contextManagement.maxTokens', { min: 1024, max: 131072 })
   };
 }
 
@@ -575,6 +901,24 @@ function validateQueryInput(value, name = 'query') {
 
 function validateChatTextInput(value) {
   return validateString(value, 'message', { max: MAX_CHAT_CHARS });
+}
+
+// Renderer image attachments arrive as dataUrls; capped hard so a paste
+// cannot flood the bridge (main re-validates size/mime against the vision
+// allowlist before prompting).
+function validateImageAttachments(value) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new Error('images must be an array.');
+  if (value.length > 4) throw new Error('Too many images (max 4).');
+  return value.map((entry, index) => {
+    const dataUrl = validateString(
+      typeof entry === 'object' && entry !== null ? entry.dataUrl : entry,
+      `images[${index}]`,
+      { max: 7_500_000 }
+    );
+    if (!dataUrl.startsWith('data:image/')) throw new Error(`images[${index}] must be an image data URL.`);
+    return { dataUrl };
+  });
 }
 
 function validateSkillNameInput(value) {
@@ -759,7 +1103,9 @@ app.whenReady().then(async () => {
     getDefaultWorkspaceRoot: () => workspaceRoot || homeBaseRoot,
     emit: emitAgentEvent,
     requestCommandApproval,
-    log: logger
+    requestGitCommitApproval,
+    log: logger,
+    appVersion: app.getVersion()
   });
 
   setupIpc();
@@ -776,4 +1122,11 @@ app.whenReady().then(async () => {
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();
+});
+
+app.on('before-quit', () => {
+  try {
+    sessionManager?.closeMcpClients?.();
+  } catch {}
+  disposeTerminalSessions();
 });

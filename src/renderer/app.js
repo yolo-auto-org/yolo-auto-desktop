@@ -43,10 +43,42 @@ const SESSION_REVIEW_STORAGE_KEY = 'yolo-session-reviews';
 const SESSION_REVIEW_LIMIT = 500;
 const DEFAULT_COMPACTION_SETTINGS = Object.freeze({ enabled: true, reserveTokens: 32_000, keepRecentTokens: 20_000 });
 const CHAT_HISTORY_PAGE_SIZE = 80;
+const SESSION_REMOVE_ARM_MS = 2500;
 const MESSAGE_TEXT_COLLAPSE_CHARS = 24_000;
 const THINKING_TEXT_COLLAPSE_CHARS = 12_000;
 const MESSAGE_PREVIEW_HEAD_CHARS = 12_000;
 const MESSAGE_PREVIEW_TAIL_CHARS = 6_000;
+
+// ---- SVG icon system (Kern) ----
+// One consistent line-icon vocabulary: 16x16 viewBox, 1.5px stroke, round
+// caps/joins, color inherited from currentColor so hover/active/muted
+// states keep working. No unicode glyph icons in the chrome.
+const ICONS = Object.freeze({
+  sessions: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.75" y="2.75" width="10.5" height="4.25" rx="1.5"/><path d="M5.25 7v1.5L7 7"/><rect x="2.75" y="9.25" width="10.5" height="4" rx="1.5"/></svg>',
+  folder: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.25 11.75V4.25c0-.83.67-1.5 1.5-1.5h2.6c.44 0 .86.19 1.15.53l.9 1.04c.29.33.7.53 1.14.53h2.71c.83 0 1.5.67 1.5 1.5v5.4c0 .83-.67 1.5-1.5 1.5h-8.5c-.83 0-1.5-.67-1.5-1.5z"/></svg>',
+  sliders: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.25 3.25h3.75M9.75 3.25h4M8 2.25v2"/><path d="M2.25 8h2M7.25 8h6.5M5.75 7v2"/><path d="M2.25 12.75h6M11.25 12.75h2.5M10 11.75v2"/></svg>',
+  theme: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 2.75a5.25 5.25 0 0 1 0 10.5z" fill="currentColor" stroke="none"/></svg>',
+  terminal: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.75" width="12" height="10.5" rx="1.75"/><path d="M4.75 6.25l2.25 2.25-2.25 2.25"/><path d="M8.75 10.75h2.5"/></svg>',
+  git: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="2" x2="4" y2="10"/><circle cx="4" cy="12" r="2"/><circle cx="12" cy="4" r="2"/><path d="M12 6a6 6 0 0 1-6 6"/></svg>',
+  checkpoints: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 8a6 6 0 1 0 6-6 6.5 6.5 0 0 0-4.49 1.83L2 5.33"/><path d="M2 2v3.33h3.33"/></svg>',
+  eye: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.75 8c1.4-2.5 3.6-4.25 6.25-4.25S12.85 5.5 14.25 8c-1.4 2.5-3.6 4.25-6.25 4.25S3.15 10.5 1.75 8z"/><circle cx="8" cy="8" r="1.9"/></svg>',
+  refresh: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 8a6 6 0 1 1-6-6 6.5 6.5 0 0 1 4.49 1.83L14 5.33"/><path d="M14 2v3.33h-3.33"/></svg>',
+  x: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>',
+  'chevron-right': '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5l5 4.5-5 4.5"/></svg>',
+  'chevron-up': '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 10.5L8 6l4.5 4.5"/></svg>',
+  'chevron-down': '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 5.5L8 10l4.5-4.5"/></svg>',
+  'folder-plus': '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.25 11.75V4.25c0-.83.67-1.5 1.5-1.5h2.6c.44 0 .86.19 1.15.53l.9 1.04c.29.33.7.53 1.14.53h2.71c.83 0 1.5.67 1.5 1.5v5.4c0 .83-.67 1.5-1.5 1.5h-8.5c-.83 0-1.5-.67-1.5-1.5z"/><path d="M8 7.5v3.5M6.25 9.25h3.5"/></svg>',
+  'external-link': '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8.75v3.5a1.25 1.25 0 0 1-1.25 1.25H4.25A1.25 1.25 0 0 1 3 12.25v-7A1.25 1.25 0 0 1 4.25 4h3.5"/><path d="M6.75 9.25l7-7"/><path d="M10.25 2.25h3.5v3.5"/></svg>',
+  'arrow-down': '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.75v9.5"/><path d="M4.25 8.75L8 12.5l3.75-3.75"/></svg>',
+  circle: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5"/></svg>',
+  'circle-half': '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5"/><path d="M8 3a5 5 0 0 1 0 10z" fill="currentColor" stroke="none"/></svg>',
+  check: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8.75l2.75 2.75 6.25-6.5"/></svg>',
+  minus: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 8h9"/></svg>'
+});
+
+function icon(name) {
+  return ICONS[name] || '';
+}
 
 const state = {
   settings: {},
@@ -79,12 +111,18 @@ const state = {
   },
   queues: { steering: [], followUp: [] },
   concurrency: { maxConcurrency: 2, runningCount: 0, runningSessions: [], canStart: true, pendingText: '' },
+  quota: null,
   skills: { skills: [], diagnostics: [], extraDirs: [], skillDirs: [], loading: false, error: '' },
   filePicker: { open: false, mode: 'file', query: '', results: [], selectedIndex: 0, anchor: null, requestId: 0 },
   sessionBrowser: { query: '', sortKey: 'date', sortDir: 'desc', tab: 'all' },
   sidebarCollapsed: localStorage.getItem('yolo-sidebar-collapsed') === 'true',
   theme: localStorage.getItem('yolo-theme') || document.documentElement.dataset.theme || 'dark',
-  updates: { type: 'idle', message: 'Updates are idle.', checking: false }
+  updates: { type: 'idle', message: 'Updates are idle.', checking: false },
+  customCommands: [],
+  composerImages: [],
+  skillsQuery: '',
+  agentMode: localStorage.getItem('yolo-agent-mode') || 'chat',
+  explorer: { open: false, expanded: new Set(), dirty: new Set(), activePath: '', cache: new Map() }
 };
 
 const els = {
@@ -131,6 +169,7 @@ const els = {
   refreshSkillsBtn: document.getElementById('refreshSkillsBtn'),
   saveSkillDirsBtn: document.getElementById('saveSkillDirsBtn'),
   skillsList: document.getElementById('skillsList'),
+  skillsSearchInput: document.getElementById('skillsSearchInput'),
   skillsStatus: document.getElementById('skillsStatus'),
   skillsDirsSummary: document.getElementById('skillsDirsSummary'),
   skillsExtraDirsInput: document.getElementById('skillsExtraDirsInput'),
@@ -168,7 +207,81 @@ const els = {
   concurrencyBlockersList: document.getElementById('concurrencyBlockersList'),
   closeConcurrencyBtn: document.getElementById('closeConcurrencyBtn'),
   cancelConcurrencyBtn: document.getElementById('cancelConcurrencyBtn'),
-  openSessionManagementBtn: document.getElementById('openSessionManagementBtn')
+  openSessionManagementBtn: document.getElementById('openSessionManagementBtn'),
+  checkpointsBtn: document.getElementById('checkpointsBtn'),
+  checkpointsModal: document.getElementById('checkpointsModal'),
+  closeCheckpointsBtn: document.getElementById('closeCheckpointsBtn'),
+  closeCheckpointsFooterBtn: document.getElementById('closeCheckpointsFooterBtn'),
+  refreshCheckpointsBtn: document.getElementById('refreshCheckpointsBtn'),
+  checkpointsList: document.getElementById('checkpointsList'),
+  checkpointsStatus: document.getElementById('checkpointsStatus'),
+  mcpStatus: document.getElementById('mcpStatus'),
+  mcpList: document.getElementById('mcpList'),
+  refreshMcpBtn: document.getElementById('refreshMcpBtn'),
+  enableAllMcpBtn: document.getElementById('enableAllMcpBtn'),
+  editReviewInput: document.getElementById('editReviewInput'),
+  saveSkillBtn: document.getElementById('saveSkillBtn'),
+  saveSkillModal: document.getElementById('saveSkillModal'),
+  closeSaveSkillBtn: document.getElementById('closeSaveSkillBtn'),
+  cancelSaveSkillBtn: document.getElementById('cancelSaveSkillBtn'),
+  confirmSaveSkillBtn: document.getElementById('confirmSaveSkillBtn'),
+  skillNameInput: document.getElementById('skillNameInput'),
+  skillDescriptionInput: document.getElementById('skillDescriptionInput'),
+  saveSkillStatus: document.getElementById('saveSkillStatus'),
+  gitBtn: document.getElementById('gitBtn'),
+  gitModal: document.getElementById('gitModal'),
+  closeGitBtn: document.getElementById('closeGitBtn'),
+  closeGitFooterBtn: document.getElementById('closeGitFooterBtn'),
+  refreshGitBtn: document.getElementById('refreshGitBtn'),
+  gitModalSubtitle: document.getElementById('gitModalSubtitle'),
+  gitStatusBody: document.getElementById('gitStatusBody'),
+  terminalBtn: document.getElementById('terminalBtn'),
+  terminalPanel: document.getElementById('terminalPanel'),
+  terminalCloseBtn: document.getElementById('terminalCloseBtn'),
+  terminalClearBtn: document.getElementById('terminalClearBtn'),
+  terminalOutput: document.getElementById('terminalOutput'),
+  terminalInput: document.getElementById('terminalInput'),
+  composerImages: document.getElementById('composerImages'),
+  reviewToggleBtn: document.getElementById('reviewToggleBtn'),
+  reviewToggleState: document.getElementById('reviewToggleState'),
+  cacheUsageText: document.getElementById('cacheUsageText'),
+  quotaUsageText: document.getElementById('quotaUsageText'),
+  quotaModeAutoBtn: document.getElementById('quotaModeAutoBtn'),
+  quotaModeManualBtn: document.getElementById('quotaModeManualBtn'),
+  quotaAutoPane: document.getElementById('quotaAutoPane'),
+  quotaPlanSelect: document.getElementById('quotaPlanSelect'),
+  quotaCustomUnitsField: document.getElementById('quotaCustomUnitsField'),
+  quotaCustomUnitsInput: document.getElementById('quotaCustomUnitsInput'),
+  quotaUsageSummary: document.getElementById('quotaUsageSummary'),
+  quotaRefreshBtn: document.getElementById('quotaRefreshBtn'),
+  quotaManualNote: document.getElementById('quotaManualNote'),
+  modeChatBtn: document.getElementById('modeChatBtn'),
+  modeAgentBtn: document.getElementById('modeAgentBtn'),
+  modePlanBtn: document.getElementById('modePlanBtn'),
+  contextWindowSelect: document.getElementById('contextWindowSelect'),
+  customContextWindowField: document.getElementById('customContextWindowField'),
+  customContextWindowInput: document.getElementById('customContextWindowInput'),
+  maxTokensInput: document.getElementById('maxTokensInput'),
+  smartContextInput: document.getElementById('smartContextInput'),
+  sharpModeInput: document.getElementById('sharpModeInput'),
+  usageInsightsBody: document.getElementById('usageInsightsBody'),
+  explorerPanel: document.getElementById('explorerPanel'),
+  explorerTree: document.getElementById('explorerTree'),
+  explorerWorkspaceName: document.getElementById('explorerWorkspaceName'),
+  explorerRefreshBtn: document.getElementById('explorerRefreshBtn'),
+  explorerCloseBtn: document.getElementById('explorerCloseBtn'),
+  explorerToggleBtn: document.getElementById('explorerToggleBtn'),
+  fileViewerModal: document.getElementById('fileViewerModal'),
+  fileViewerBody: document.getElementById('fileViewerBody'),
+  fileViewerCloseBtn: document.getElementById('fileViewerCloseBtn'),
+  fileViewerCloseFooterBtn: document.getElementById('fileViewerCloseFooterBtn'),
+  railSessionsViewBtn: document.getElementById('railSessionsViewBtn'),
+  railFilesViewBtn: document.getElementById('railFilesViewBtn'),
+  sideSessions: document.getElementById('sideSessions'),
+  chatPage: document.getElementById('chatPage'),
+  settingsPage: document.getElementById('settingsPage'),
+  appearanceThemeBtn: document.getElementById('appearanceThemeBtn'),
+  appearanceThemeStatus: document.getElementById('appearanceThemeStatus')
 };
 
 init();
@@ -201,6 +314,7 @@ async function init() {
     const bootstrap = await window.yolo.bootstrap();
     state.settings = bootstrap.settings || {};
     state.concurrency.maxConcurrency = normalizeMaxConcurrency(state.settings.maxConcurrency);
+    window.yolo.getQuotaState().then(updateQuotaSnapshot).catch(() => {});
     state.homeBaseRoot = bootstrap.homeBaseRoot || '';
     state.workspaceRoot = bootstrap.workspaceRoot || '';
     applySessionPayload(bootstrap);
@@ -209,6 +323,11 @@ async function init() {
       partialAssistantThinkingText: bootstrap.active?.partialAssistantThinkingText || ''
     });
     renderChrome();
+    welcomeSkillsCache = { sessionId: '', skills: [] };
+    renderWelcomeSkills();
+    loadCustomCommandsIntoState();
+    refreshGitButtonVisibility();
+    syncReviewToggleState();
   } catch (error) {
     setStatus(error.message || 'Failed to load app');
   }
@@ -243,6 +362,15 @@ function bindEvents() {
     updateFilePickerFromCaret();
   });
   els.promptInput.addEventListener('paste', pastePlainText);
+  els.promptInput.addEventListener('dragover', (event) => {
+    if ([...(event.dataTransfer?.types || [])].includes('Files')) event.preventDefault();
+  });
+  els.promptInput.addEventListener('drop', (event) => {
+    const files = [...(event.dataTransfer?.files || [])].filter((file) => file.type.startsWith('image/'));
+    if (files.length === 0) return;
+    event.preventDefault();
+    for (const file of files) addComposerImage(file);
+  });
   els.promptInput.addEventListener('keydown', (event) => {
     if (handleFilePickerKeydown(event)) return;
 
@@ -267,6 +395,7 @@ function bindEvents() {
     if (!els.filePicker.contains(event.target) && !els.promptInput.contains(event.target)) hideFilePicker();
     if (!getSessionContextMenu()?.contains(event.target)) hideSessionContextMenu();
   });
+  document.addEventListener('click', handleCodeCopyClick);
 
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && isSessionContextMenuOpen()) {
@@ -285,6 +414,24 @@ function bindEvents() {
 
   els.newSessionBtn.addEventListener('click', createNewSession);
   if (els.collapseSidebarBtn) els.collapseSidebarBtn.addEventListener('click', toggleSidebar);
+  if (els.railSessionsViewBtn) els.railSessionsViewBtn.addEventListener('click', () => setSideView('sessions'));
+  if (els.railFilesViewBtn) els.railFilesViewBtn.addEventListener('click', () => setSideView('files'));
+  if (els.appearanceThemeBtn) els.appearanceThemeBtn.addEventListener('click', toggleTheme);
+  if (els.quotaModeAutoBtn) els.quotaModeAutoBtn.addEventListener('click', () => { setQuotaMode('auto'); });
+  if (els.quotaModeManualBtn) els.quotaModeManualBtn.addEventListener('click', () => { setQuotaMode('manual'); });
+  if (els.quotaPlanSelect) els.quotaPlanSelect.addEventListener('change', () => {
+    if (els.quotaCustomUnitsField) els.quotaCustomUnitsField.hidden = els.quotaPlanSelect.value !== 'custom';
+  });
+  if (els.quotaRefreshBtn) els.quotaRefreshBtn.addEventListener('click', async () => {
+    els.quotaRefreshBtn.disabled = true;
+    try {
+      updateQuotaSnapshot(await window.yolo.refreshQuotaUsage());
+    } catch (error) {
+      setStatus(error?.message || 'Failed to fetch usage');
+    } finally {
+      els.quotaRefreshBtn.disabled = false;
+    }
+  });
   if (els.workspaceSelect) els.workspaceSelect.addEventListener('change', handleWorkspaceSelectChange);
   if (els.sessionsPaneBtn) els.sessionsPaneBtn.addEventListener('click', () => openSessionsPane());
   if (els.closeSessionsBtn) els.closeSessionsBtn.addEventListener('click', closeSessionsPane);
@@ -318,6 +465,13 @@ function bindEvents() {
   if (els.settingsModal) els.settingsModal.addEventListener('mousedown', (event) => {
     if (event.target === els.settingsModal) closeSettings();
   });
+  // Settings is an embedded page now — Escape returns to chat.
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && els.settingsPage && !els.settingsPage.classList.contains('hidden')) {
+      if (document.activeElement && els.settingsPage.contains(document.activeElement)) return;
+      closeSettings();
+    }
+  });
   if (els.concurrencyModal) els.concurrencyModal.addEventListener('mousedown', (event) => {
     if (event.target === els.concurrencyModal) closeConcurrencyModal();
   });
@@ -326,6 +480,86 @@ function bindEvents() {
   if (els.openSessionManagementBtn) els.openSessionManagementBtn.addEventListener('click', () => {
     closeConcurrencyModal();
     openSessionsPane('running');
+  });
+  if (els.checkpointsBtn) els.checkpointsBtn.addEventListener('click', openCheckpointsModal);
+  if (els.reviewToggleBtn) els.reviewToggleBtn.addEventListener('click', toggleEditReview);
+  for (const [button, mode] of [[els.modeChatBtn, 'chat'], [els.modeAgentBtn, 'agent'], [els.modePlanBtn, 'plan']]) {
+    if (!button) continue;
+    button.addEventListener('click', () => setAgentMode(mode));
+  }
+  syncModePills();
+  if (els.closeCheckpointsBtn) els.closeCheckpointsBtn.addEventListener('click', closeCheckpointsModal);
+  if (els.closeCheckpointsFooterBtn) els.closeCheckpointsFooterBtn.addEventListener('click', closeCheckpointsModal);
+  if (els.refreshCheckpointsBtn) els.refreshCheckpointsBtn.addEventListener('click', () => renderCheckpoints());
+  if (els.checkpointsModal) els.checkpointsModal.addEventListener('mousedown', (event) => {
+    if (event.target === els.checkpointsModal) closeCheckpointsModal();
+  });
+  if (els.refreshMcpBtn) els.refreshMcpBtn.addEventListener('click', loadMcpPane);
+  if (els.skillsSearchInput) {
+    els.skillsSearchInput.addEventListener('input', () => {
+      state.skillsQuery = els.skillsSearchInput.value;
+      renderSkillsPane();
+    });
+    els.skillsSearchInput.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      els.skillsSearchInput.value = '';
+      state.skillsQuery = '';
+      renderSkillsPane();
+    });
+  }
+  if (els.gitBtn) els.gitBtn.addEventListener('click', openGitModal);
+  if (els.closeGitBtn) els.closeGitBtn.addEventListener('click', closeGitModal);
+  if (els.closeGitFooterBtn) els.closeGitFooterBtn.addEventListener('click', closeGitModal);
+  if (els.refreshGitBtn) els.refreshGitBtn.addEventListener('click', () => renderGitStatus());
+  if (els.gitModal) els.gitModal.addEventListener('mousedown', (event) => {
+    if (event.target === els.gitModal) closeGitModal();
+  });
+  if (els.terminalBtn) els.terminalBtn.addEventListener('click', toggleTerminalPanel);
+  if (els.terminalCloseBtn) els.terminalCloseBtn.addEventListener('click', toggleTerminalPanel);
+  if (els.terminalClearBtn) els.terminalClearBtn.addEventListener('click', () => {
+    if (els.terminalOutput) els.terminalOutput.textContent = '';
+  });
+  if (els.terminalInput) els.terminalInput.addEventListener('keydown', async (event) => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    const command = els.terminalInput.value.trim();
+    if (!command) return;
+    els.terminalInput.value = '';
+    await runTerminalCommand(command);
+  });
+  if (window.yolo?.onTerminalEvent) {
+    window.yolo.onTerminalEvent((event) => {
+      if (event?.type === 'output' && els.terminalOutput) {
+        appendTerminalOutput(event.chunk || '');
+      }
+    });
+  }
+  if (els.saveSkillBtn) els.saveSkillBtn.addEventListener('click', openSaveSkillModal);
+  if (els.closeSaveSkillBtn) els.closeSaveSkillBtn.addEventListener('click', closeSaveSkillModal);
+  if (els.cancelSaveSkillBtn) els.cancelSaveSkillBtn.addEventListener('click', closeSaveSkillModal);
+  if (els.confirmSaveSkillBtn) els.confirmSaveSkillBtn.addEventListener('click', confirmSaveSkill);
+  if (els.saveSkillModal) els.saveSkillModal.addEventListener('mousedown', (event) => {
+    if (event.target === els.saveSkillModal) closeSaveSkillModal();
+  });
+  if (els.enableAllMcpBtn) els.enableAllMcpBtn.addEventListener('click', async () => {
+    const servers = await window.yolo.listMcpServers(state.activeSessionId).catch(() => []);
+    const disabled = (servers || []).filter((server) => !server.enabled);
+    if (!disabled.length) return;
+    els.enableAllMcpBtn.disabled = true;
+    try {
+      let latest = servers;
+      for (const server of disabled) {
+        latest = await window.yolo.setMcpServerEnabled(state.activeSessionId, server.name, true);
+      }
+      renderMcpList(Array.isArray(latest) ? latest : []);
+      setStatus(`Enabled ${disabled.length} MCP server(s) — their tools join new sessions`);
+    } catch (error) {
+      setStatus(displayError(error));
+    } finally {
+      els.enableAllMcpBtn.disabled = false;
+    }
   });
 
   els.chooseWorkspaceBtn.addEventListener('click', chooseWorkspace);
@@ -337,6 +571,15 @@ function bindEvents() {
   els.cancelSettingsBtn.addEventListener('click', closeSettings);
 
   els.saveSettingsBtn.addEventListener('click', saveSettings);
+  if (els.contextWindowSelect) els.contextWindowSelect.addEventListener('change', syncCustomContextField);
+  if (els.explorerToggleBtn) els.explorerToggleBtn.addEventListener('click', toggleExplorerPanel);
+  if (els.explorerCloseBtn) els.explorerCloseBtn.addEventListener('click', () => setSideView('sessions'));
+  if (els.explorerRefreshBtn) els.explorerRefreshBtn.addEventListener('click', () => refreshExplorer({ deep: true }));
+  if (els.fileViewerCloseBtn) els.fileViewerCloseBtn.addEventListener('click', closeFileViewer);
+  if (els.fileViewerCloseFooterBtn) els.fileViewerCloseFooterBtn.addEventListener('click', closeFileViewer);
+  if (els.fileViewerModal) els.fileViewerModal.addEventListener('mousedown', (event) => {
+    if (event.target === els.fileViewerModal) closeFileViewer();
+  });
   if (els.clearApiKeyBtn) els.clearApiKeyBtn.addEventListener('click', clearApiKey);
   els.resetBtn.addEventListener('click', async () => {
     if (state.busy) {
@@ -421,11 +664,104 @@ function focusPromptEnd() {
 }
 
 function pastePlainText(event) {
+  const images = collectClipboardImages(event.clipboardData);
+  if (images.length > 0) {
+    event.preventDefault();
+    for (const image of images) addComposerImage(image);
+    return;
+  }
   event.preventDefault();
   const text = event.clipboardData?.getData('text/plain') || '';
   insertTextAtCaret(text);
   autoGrowPrompt();
   updateFilePickerFromCaret();
+}
+
+// ---- Run modes: Chat (ask), Agent (autonomous + live plan), Plan (approve first) ----
+
+function setAgentMode(mode) {
+  const next = ['chat', 'agent', 'plan'].includes(mode) ? mode : 'chat';
+  state.agentMode = next;
+  localStorage.setItem('yolo-agent-mode', next);
+  syncModePills();
+  const hint = next === 'agent'
+    ? 'Agent mode — autonomous run with a live plan you can steer'
+    : next === 'plan'
+      ? 'Plan mode — the agent drafts a megaplan; you approve before it executes'
+      : 'Chat mode';
+  setStatus(hint);
+}
+
+function syncModePills() {
+  for (const [button, mode] of [[els.modeChatBtn, 'chat'], [els.modeAgentBtn, 'agent'], [els.modePlanBtn, 'plan']]) {
+    if (!button) continue;
+    const active = state.agentMode === mode;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-selected', String(active));
+  }
+}
+
+// ---- composer image attachments ----
+
+const MAX_COMPOSER_IMAGES = 4;
+const MAX_COMPOSER_IMAGE_BYTES = 5 * 1024 * 1024;
+
+function collectClipboardImages(clipboardData) {
+  const files = [];
+  if (!clipboardData?.items) return files;
+  for (const item of clipboardData.items) {
+    if (item.kind === 'file' && item.type.startsWith('image/')) {
+      const file = item.getAsFile();
+      if (file && file.size <= MAX_COMPOSER_IMAGE_BYTES) files.push(file);
+    }
+  }
+  return files;
+}
+
+function addComposerImage(file) {
+  if (!state.composerImages) state.composerImages = [];
+  if (state.composerImages.length >= MAX_COMPOSER_IMAGES) {
+    setStatus(`Up to ${MAX_COMPOSER_IMAGES} images per message.`);
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    state.composerImages.push({ dataUrl: String(reader.result || '') });
+    renderComposerImages();
+    setStatus('Image attached');
+  };
+  reader.readAsDataURL(file);
+}
+
+function renderComposerImages() {
+  if (!els.composerImages) return;
+  els.composerImages.innerHTML = '';
+  const images = state.composerImages || [];
+  els.composerImages.classList.toggle('hidden', images.length === 0);
+  images.forEach((image, index) => {
+    const chip = document.createElement('div');
+    chip.className = 'composer-image-chip';
+    const thumb = document.createElement('img');
+    thumb.src = image.dataUrl;
+    thumb.alt = 'Attached image';
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'composer-image-remove';
+    remove.innerHTML = icon('x');
+    remove.title = 'Remove image';
+    remove.addEventListener('click', () => {
+      state.composerImages.splice(index, 1);
+      renderComposerImages();
+    });
+    chip.appendChild(thumb);
+    chip.appendChild(remove);
+    els.composerImages.appendChild(chip);
+  });
+}
+
+function clearComposerImages() {
+  state.composerImages = [];
+  renderComposerImages();
 }
 
 function insertTextAtCaret(text) {
@@ -612,9 +948,23 @@ function getActiveSlashCommand() {
 
 function matchingSlashCommands(query) {
   const needle = String(query || '').toLowerCase();
-  return COMMAND_SUGGESTIONS
-    .filter((command) => command.name.slice(1).toLowerCase().startsWith(needle))
-    .slice(0, 30);
+  const custom = (state.customCommands || [])
+    .filter((command) => command.name.toLowerCase().startsWith(needle))
+    .map((command) => ({ name: `/${command.name}`, description: command.description || 'Custom command' }));
+  return [
+    ...COMMAND_SUGGESTIONS.filter((command) => command.name.slice(1).toLowerCase().startsWith(needle)),
+    ...custom
+  ].slice(0, 30);
+}
+
+async function loadCustomCommandsIntoState() {
+  if (!window.yolo?.listCustomCommands) return;
+  try {
+    const payload = await window.yolo.listCustomCommands();
+    state.customCommands = payload?.commands || [];
+  } catch {
+    state.customCommands = [];
+  }
 }
 
 function getEditorTextBefore(node, offset) {
@@ -927,6 +1277,8 @@ function applyWorkspaceResult(result = {}) {
   state.sessions = state.sessions.map((session) => session.id === state.activeSessionId ? { ...session, title: 'New chat', workspaceRoot: state.workspaceRoot } : session);
   if (changed) clearMessages();
   renderChrome();
+  refreshGitButtonVisibility();
+  if (changed) refreshExplorer({ deep: true });
 }
 
 function setChromeToggle(button, direction, label, expanded) {
@@ -1000,7 +1352,11 @@ function renderSkillsPane() {
 
   renderSkillDirsSummary();
 
-  const skills = state.skills.skills || [];
+  const allSkills = state.skills.skills || [];
+  const query = String(state.skillsQuery || '').trim().toLowerCase();
+  const skills = query
+    ? allSkills.filter((skill) => skillMatchesQuery(skill, query))
+    : allSkills;
   const diagnostics = state.skills.diagnostics || [];
   const skillDirs = state.skills.skillDirs || [];
   if (els.skillsStatus) {
@@ -1011,7 +1367,8 @@ function renderSkillsPane() {
       els.skillsStatus.textContent = state.skills.error;
       els.skillsStatus.title = '';
     } else {
-      els.skillsStatus.textContent = `${skills.length} skills available${diagnostics.length ? ` · ${diagnostics.length} notices` : ''}${skillDirs.length ? ` · ${skillDirs.length} locations` : ''}`;
+      const matchText = query ? `${skills.length} of ${allSkills.length} skills match “${query}”` : `${allSkills.length} skills available`;
+      els.skillsStatus.textContent = `${matchText}${!query && diagnostics.length ? ` · ${diagnostics.length} notices` : ''}${skillDirs.length ? ` · ${skillDirs.length} locations` : ''}`;
       els.skillsStatus.title = skillDirs.map((entry) => `${entry.label || 'folder'}: ${entry.path}`).join('\n');
     }
     els.skillsStatus.classList.toggle('error-text', !!state.skills.error);
@@ -1028,14 +1385,18 @@ function renderSkillsPane() {
   }
 
   els.skillsList.innerHTML = '';
-  for (const diagnostic of diagnostics) {
-    els.skillsList.appendChild(createSkillDiagnosticItem(diagnostic));
+  if (!query) {
+    for (const diagnostic of diagnostics) {
+      els.skillsList.appendChild(createSkillDiagnosticItem(diagnostic));
+    }
   }
 
   if (!skills.length) {
     const empty = document.createElement('div');
     empty.className = 'sessions-empty';
-    empty.textContent = diagnostics.length ? 'No loadable skills found' : 'No skills found';
+    empty.textContent = query
+      ? `No skills match “${query}” — try a shorter search, or add skills in your YOLO Auto home.`
+      : (diagnostics.length ? 'No loadable skills found' : 'No skills found');
     els.skillsList.appendChild(empty);
     return;
   }
@@ -1043,6 +1404,16 @@ function renderSkillsPane() {
   for (const skill of skills) {
     els.skillsList.appendChild(createSkillManageItem(skill));
   }
+}
+
+function skillMatchesQuery(skill, query) {
+  const haystack = [
+    skill.name,
+    skill.description,
+    skill.location,
+    skill.source
+  ].map((part) => String(part || '').toLowerCase()).join('\n');
+  return haystack.includes(query);
 }
 
 function renderSkillDirsSummary() {
@@ -1127,7 +1498,12 @@ function createSkillManageItem(skill) {
 
   const meta = document.createElement('div');
   meta.className = 'skill-manage-meta';
-  meta.textContent = [skill.source, skill.disableModelInvocation ? 'manual only' : '', skill.location].filter(Boolean).join(' · ');
+  meta.textContent = [
+    skill.source,
+    skill.usageCount ? `used ${skill.usageCount}×` : 'never used',
+    skill.disableModelInvocation ? 'manual only' : '',
+    skill.location
+  ].filter(Boolean).join(' · ');
   if (skill.location) meta.title = skill.location;
 
   copy.appendChild(title);
@@ -1448,13 +1824,41 @@ function renderSessionMetrics() {
   if (!metrics) {
     els.contextUsageText.textContent = 'Context: ? / 128k';
     els.tokenUsageText.textContent = 'I/O: 0 in · 0 out';
+    if (els.cacheUsageText) els.cacheUsageText.hidden = true;
     els.sessionMetrics.title = 'Session context and token usage are not available yet.';
     return;
   }
 
   els.contextUsageText.textContent = `Context: ${formatContextMetric(metrics.context)}`;
   els.tokenUsageText.textContent = `I/O: ${formatTokenMetric(metrics.usage?.input)} in · ${formatTokenMetric(metrics.usage?.output)} out`;
+  renderCacheChip(metrics.cache, metrics.usage);
   els.sessionMetrics.title = buildSessionMetricsTitle(metrics);
+}
+
+// Cache chip: ratio when the endpoint reports cached tokens, an explicit "—"
+// when it does not, and nothing at all before any usage exists.
+function renderCacheChip(cache = {}, usage = {}) {
+  if (!els.cacheUsageText) return;
+  if (cache.hitRatio !== null && cache.reported) {
+    els.cacheUsageText.hidden = false;
+    els.cacheUsageText.textContent = `Cache: ${Math.round(cache.hitRatio * 100)}%`;
+    els.cacheUsageText.title = [
+      `${formatTokenMetric(cache.read)} prompt tokens served from cache`,
+      `${formatTokenMetric(cache.write)} written to cache`,
+      `${formatTokenMetric(cache.uncached)} uncached`,
+      `${Math.round(cache.hitRatio * 100)}% of all prompt tokens hit the cache`
+    ].join('\n');
+    els.cacheUsageText.classList.remove('muted');
+    return;
+  }
+  if (cache.reported === false && (Number(usage.input) > 0 || Number(usage.cacheRead) > 0)) {
+    els.cacheUsageText.hidden = false;
+    els.cacheUsageText.textContent = 'Cache: —';
+    els.cacheUsageText.title = 'This endpoint reports no cached-token usage, so the hit ratio is unknown. Prompt caching may still apply internally.';
+    els.cacheUsageText.classList.add('muted');
+    return;
+  }
+  els.cacheUsageText.hidden = true;
 }
 
 function formatContextMetric(context = {}) {
@@ -1469,9 +1873,11 @@ function formatCompactSessionMetrics(metrics = {}) {
   if (!metrics.context && !metrics.usage) return '';
   const context = metrics.context || {};
   const usage = metrics.usage || {};
+  const cache = metrics.cache || {};
   const parts = [];
   if (Number.isFinite(Number(context.percent))) parts.push(`${Math.round(Number(context.percent))}% ctx`);
   else if (context.contextWindow) parts.push('? ctx');
+  if (cache.hitRatio !== null && cache.reported) parts.push(`${Math.round(cache.hitRatio * 100)}% cache`);
   if (Number(usage.input) || Number(usage.output)) parts.push(`${formatTokenMetric(usage.input)} in/${formatTokenMetric(usage.output)} out`);
   return parts.join(' · ');
 }
@@ -1479,16 +1885,21 @@ function formatCompactSessionMetrics(metrics = {}) {
 function buildSessionMetricsTitle(metrics = {}) {
   const usage = metrics.usage || {};
   const compaction = metrics.compaction || {};
+  const cache = metrics.cache || {};
+  const cacheLine = cache.hitRatio !== null && cache.reported
+    ? `Cache: ${Math.round(cache.hitRatio * 100)}% hit (${formatTokenMetric(cache.read)} read · ${formatTokenMetric(cache.write)} written · ${formatTokenMetric(cache.uncached)} uncached)`
+    : cache.reported === false ? 'Cache: endpoint reports no cached tokens' : '';
   return [
     `Context: ${formatContextMetric(metrics.context || {})}`,
     `Input tokens: ${formatTokenMetric(usage.input)}`,
     `Output tokens: ${formatTokenMetric(usage.output)}`,
     `Total tokens: ${formatTokenMetric(usage.total)}`,
     `Cost: $${Number(usage.cost || 0).toFixed(4)}`,
+    cacheLine,
     `Auto compaction: ${compaction.enabled === false ? 'off' : 'on'}`,
     compaction.reserveTokens ? `Reserve tokens: ${formatTokenMetric(compaction.reserveTokens)}` : '',
     compaction.keepRecentTokens ? `Keep recent tokens: ${formatTokenMetric(compaction.keepRecentTokens)}` : '',
-    compaction.lastCompactedAt ? `Last compaction: ${formatDateTime(compaction.lastCompactedAt)}` : ''
+    compaction.lastCompactedAt ? `Last compaction: ${formatDateTime(compaction.lastCompactedAt)} (cache prefix rebuilt after it)` : ''
   ].filter(Boolean).join('\n');
 }
 
@@ -1946,19 +2357,10 @@ async function deleteSession(sessionOrId, triggerButton) {
   const sessionId = session?.id;
   if (!sessionId) return;
 
-  if (getSessionStatus(session) === 'running') {
-    setStatus('Cancel the running session before deleting it');
-    return;
-  }
-
-  const title = session.title || 'New chat';
-  const confirmed = window.confirm(`Delete session "${title}"?\n\nThis removes the saved chat and cannot be undone.`);
-  if (!confirmed) return;
-
   const previousActiveId = state.activeSessionId;
   try {
     if (triggerButton) triggerButton.disabled = true;
-    setStatus('Deleting session…');
+    setStatus('Removing session…');
     const payload = await window.yolo.deleteSession(sessionId);
     if (Object.prototype.hasOwnProperty.call(state.sessionReviews || {}, sessionId)) {
       delete state.sessionReviews[sessionId];
@@ -1972,13 +2374,41 @@ async function deleteSession(sessionOrId, triggerButton) {
         partialAssistantThinkingText: payload.active?.partialAssistantThinkingText || ''
       });
     }
+    renderSessions();
     renderChrome();
-    setStatus('Session deleted');
+    setStatus('Session removed');
   } catch (error) {
     addAssistantError(error);
   } finally {
     if (triggerButton?.isConnected) triggerButton.disabled = false;
   }
+}
+
+// Two-step inline confirm: first click arms for SESSION_REMOVE_ARM_MS, second click removes.
+function bindSessionRemoveButton(button, session) {
+  let armed = false;
+  let disarmTimer = 0;
+
+  const disarm = () => {
+    armed = false;
+    window.clearTimeout(disarmTimer);
+    button.classList.remove('armed');
+    button.title = 'Remove session';
+  };
+
+  button.addEventListener('click', (event) => {
+    event.stopPropagation();
+    if (!armed) {
+      armed = true;
+      button.classList.add('armed');
+      button.title = 'Click again to remove';
+      disarmTimer = window.setTimeout(disarm, SESSION_REMOVE_ARM_MS);
+      return;
+    }
+    disarm();
+    void deleteSession(session, button);
+  });
+  button.addEventListener('keydown', (event) => event.stopPropagation());
 }
 
 function getFilteredSortedSessions() {
@@ -2016,7 +2446,7 @@ function createSessionSortHeader(label, key) {
   if (state.sessionBrowser.sortKey === key) {
     const arrow = document.createElement('span');
     arrow.className = 'sort-arrow';
-    arrow.textContent = state.sessionBrowser.sortDir === 'asc' ? '↑' : '↓';
+    arrow.innerHTML = state.sessionBrowser.sortDir === 'asc' ? icon('chevron-up') : icon('chevron-down');
     button.appendChild(arrow);
   }
   button.addEventListener('click', () => toggleSessionSort(key));
@@ -2072,20 +2502,11 @@ function createSessionTableRow(session) {
   actions.className = 'sessions-actions-cell';
   const deleteBtn = document.createElement('button');
   deleteBtn.type = 'button';
-  deleteBtn.className = 'session-delete-button';
-  deleteBtn.textContent = '🗑';
-  deleteBtn.setAttribute('aria-label', `Delete session ${session.title || 'New chat'}`);
-  if (getSessionStatus(session) === 'running') {
-    deleteBtn.disabled = true;
-    deleteBtn.title = 'Cancel the running session before deleting it';
-  } else {
-    deleteBtn.title = `Delete session: ${session.title || 'New chat'}`;
-  }
-  deleteBtn.addEventListener('click', (event) => {
-    event.stopPropagation();
-    deleteSession(session, deleteBtn);
-  });
-  deleteBtn.addEventListener('keydown', (event) => event.stopPropagation());
+  deleteBtn.className = 'session-remove-button';
+  deleteBtn.innerHTML = icon('x');
+  deleteBtn.setAttribute('aria-label', `Remove session ${session.title || 'New chat'}`);
+  deleteBtn.title = 'Remove session';
+  bindSessionRemoveButton(deleteBtn, session);
   actions.appendChild(deleteBtn);
 
   row.appendChild(date);
@@ -2240,6 +2661,23 @@ function createSessionItem(session, { showWorkspace = false, closeOnSelect = fal
 
   button.appendChild(title);
   button.appendChild(meta);
+
+  // A <span>, not a <button>: interactive descendants are invalid inside the row button.
+  const removeBtn = document.createElement('span');
+  removeBtn.className = 'session-remove-button';
+  removeBtn.setAttribute('role', 'button');
+  removeBtn.setAttribute('aria-label', `Remove session ${session.title || 'New chat'}`);
+  removeBtn.title = 'Remove session';
+  removeBtn.tabIndex = -1;
+  removeBtn.innerHTML = icon('x');
+  removeBtn.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    removeBtn.click();
+  });
+  bindSessionRemoveButton(removeBtn, session);
+  button.appendChild(removeBtn);
+
   button.addEventListener('click', async () => {
     markSessionReviewed(session);
     renderSessions();
@@ -2354,9 +2792,397 @@ function closeConcurrencyModal() {
   state.concurrency.pendingText = '';
 }
 
+async function openCheckpointsModal() {
+  if (!window.yolo?.listCheckpoints || !els.checkpointsModal) return;
+  els.checkpointsModal.classList.remove('hidden');
+  await renderCheckpoints();
+}
+
+// ---- Git panel ----
+
+async function openGitModal() {
+  if (!els.gitModal || !window.yolo?.gitSummary) return;
+  els.gitModal.classList.remove('hidden');
+  await renderGitStatus();
+}
+
+function closeGitModal() {
+  if (els.gitModal) els.gitModal.classList.add('hidden');
+}
+
+async function renderGitStatus() {
+  if (!els.gitStatusBody) return;
+  els.gitStatusBody.innerHTML = '<div class="git-loading">Checking repository…</div>';
+  let summary;
+  try {
+    summary = await window.yolo.gitSummary(state.activeSessionId);
+  } catch (error) {
+    els.gitStatusBody.innerHTML = `<div class="git-empty">${escapeHtml(displayError(error))}</div>`;
+    return;
+  }
+
+  if (!summary?.repo) {
+    if (els.gitBtn) els.gitBtn.hidden = true;
+    els.gitStatusBody.innerHTML = '<div class="git-empty">This workspace is not a git repository.</div>';
+    return;
+  }
+  if (els.gitBtn) els.gitBtn.hidden = false;
+
+  const trackBadge = `${summary.ahead || 0}↑ ${summary.behind || 0}↓`;
+  if (els.gitModalSubtitle) {
+    els.gitModalSubtitle.textContent = `${summary.branch || 'HEAD'} · ${trackBadge} · ${summary.diffStat?.files || 0} changed file(s) (+${summary.diffStat?.insertions || 0}/-${summary.diffStat?.deletions || 0})`;
+  }
+
+  const sections = [];
+
+  const fileSection = (title, rows, render) => {
+    if (!rows?.length) return '';
+    const list = document.createElement('div');
+    list.className = 'git-file-list';
+    for (const row of rows.slice(0, 30)) list.appendChild(render(row));
+    return `<div class="git-section-title">${title} (${rows.length})</div>` + list.outerHTML;
+  };
+  const fileRow = (path, label, tone) => `<div class="git-file-row ${tone || ''}"><span class="git-file-status">${escapeHtml(label)}</span><span class="git-file-path">${escapeHtml(path)}</span></div>`;
+
+  sections.push(fileSection('Staged', summary.staged, (entry) => fileRow(entry.path, entry.status, 'staged')));
+  sections.push(fileSection('Unstaged', summary.unstaged, (entry) => fileRow(entry.path, entry.status, '')));
+  sections.push(fileSection('Untracked', summary.untracked, (path) => fileRow(path, 'new', 'untracked')));
+
+  if (summary.log?.length) {
+    const logHtml = summary.log.map((entry) => `<div class="git-log-row"><span class="git-log-hash">${escapeHtml(entry.hash)}</span><span class="git-log-subject">${escapeHtml(entry.subject)}</span><span class="git-log-meta">${escapeHtml(entry.author)} · ${escapeHtml((entry.date || '').slice(0, 10))}</span></div>`).join('');
+    sections.push(`<div class="git-section-title">Recent commits</div><div class="git-log">${logHtml}</div>`);
+  }
+
+  sections.push('<div class="git-hint">Ask the agent to commit — it proposes the message and files, you confirm before anything is committed.</div>');
+
+  els.gitStatusBody.innerHTML = sections.filter(Boolean).join('') || '<div class="git-empty">Working tree clean.</div>';
+}
+
+async function refreshGitButtonVisibility() {
+  if (!els.gitBtn || !window.yolo?.gitSummary) return;
+  try {
+    const summary = await window.yolo.gitSummary(state.activeSessionId);
+    els.gitBtn.hidden = !summary?.repo;
+  } catch {
+    els.gitBtn.hidden = false;
+  }
+}
+
+// ---- Terminal panel ----
+
+// Quick edit-review toggle on the control strip: flips between applying
+// edits immediately and gating each change behind in-chat approval.
+async function toggleEditReview() {
+  if (!window.yolo?.setEditReview || !els.reviewToggleBtn) return;
+  if (state.busy) {
+    setStatus('Cancel the running session before changing edit review.');
+    return;
+  }
+  const next = state.settings.editReview === 'review' ? 'auto' : 'review';
+  els.reviewToggleBtn.disabled = true;
+  try {
+    const result = await window.yolo.setEditReview(next);
+    state.settings.editReview = result?.editReview || next;
+    syncReviewToggleState();
+    setStatus(state.settings.editReview === 'review'
+      ? 'Edit review on — the agent will pause for your approval on every file change'
+      : 'Edit review off — changes apply immediately (checkpoints still protect you)');
+  } catch (error) {
+    setStatus(displayError(error));
+  } finally {
+    els.reviewToggleBtn.disabled = false;
+  }
+}
+
+function syncReviewToggleState() {
+  if (els.reviewToggleState) {
+    els.reviewToggleState.textContent = state.settings.editReview === 'review' ? 'On' : 'Auto';
+  }
+  if (els.reviewToggleBtn) {
+    els.reviewToggleBtn.classList.toggle('active', state.settings.editReview === 'review');
+  }
+}
+
+// A checkpoint just landed — a gentle green pulse tells the user a safety
+// net appeared, without interrupting the run.
+function pulseCheckpointControl() {
+  if (!els.checkpointsBtn) return;
+  els.checkpointsBtn.classList.remove('pulse-green');
+  void els.checkpointsBtn.offsetWidth;
+  els.checkpointsBtn.classList.add('pulse-green');
+}
+
+function markAssistantStreaming(shell, streaming) {
+  if (!shell?.message) return;
+  shell.message.classList.toggle('streaming', !!streaming);
+}
+
+function flashRunComplete() {
+  const message = els.messages.querySelector('.message.assistant:last-of-type');
+  if (!message) return;
+  message.classList.remove('run-complete');
+  void message.offsetWidth;
+  message.classList.add('run-complete');
+}
+
+function toggleTerminalPanel() {
+  if (!els.terminalPanel) return;
+  const opening = els.terminalPanel.classList.contains('hidden');
+  els.terminalPanel.classList.toggle('hidden');
+  if (opening) els.terminalInput?.focus();
+}
+
+function appendTerminalOutput(chunk) {
+  if (!els.terminalOutput) return;
+  els.terminalOutput.textContent += chunk;
+  // Keep the buffer bounded so a runaway command can't balloon the DOM.
+  if (els.terminalOutput.textContent.length > 200_000) {
+    els.terminalOutput.textContent = els.terminalOutput.textContent.slice(-150_000);
+  }
+  els.terminalOutput.scrollTop = els.terminalOutput.scrollHeight;
+}
+
+async function runTerminalCommand(command) {
+  appendTerminalOutput(`\n§ ${command}\n`);
+  if (!window.yolo?.terminalRun) return;
+  try {
+    const result = await window.yolo.terminalRun('main', command);
+    if (result?.output) appendTerminalOutput(`${result.output}\n`);
+    if (result?.exitCode > 0) appendTerminalOutput(`[exit ${result.exitCode}]\n`);
+    if (result?.timedOut) appendTerminalOutput('[command timed out]\n');
+  } catch (error) {
+    appendTerminalOutput(`Terminal error: ${displayError(error)}\n`);
+  }
+}
+
+// ---- Run change-set summary ----
+
+function renderRunChanges(event = {}) {
+  const shell = ensureAssistantShell();
+  const root = document.createElement('div');
+  root.className = 'run-changes-card';
+
+  const head = document.createElement('div');
+  head.className = 'run-changes-head';
+  const title = document.createElement('span');
+  title.className = 'run-changes-title';
+  title.textContent = `Changed ${event.totals?.files || 0} file(s)`;
+  const stats = document.createElement('span');
+  stats.className = 'diff-stats';
+  stats.innerHTML = `<span class="diff-added">+${formatCount(event.totals?.added)}</span><span class="diff-removed">-${formatCount(event.totals?.removed)}</span>`;
+  head.appendChild(title);
+  head.appendChild(stats);
+  root.appendChild(head);
+
+  const list = document.createElement('div');
+  list.className = 'run-changes-files';
+  for (const file of (event.files || []).slice(0, 12)) {
+    const line = document.createElement('div');
+    line.className = 'run-changes-file';
+
+    const label = document.createElement('span');
+    label.textContent = `${file.created ? '+' : '✎'} ${file.path} (+${formatCount(file.added)}/-${formatCount(file.removed)})`;
+    line.appendChild(label);
+
+    // Per-file revert: restores just this file from the run checkpoint.
+    if (event.checkpointId && file.absolutePath) {
+      const fileRevert = document.createElement('button');
+      fileRevert.type = 'button';
+      fileRevert.className = 'run-changes-file-revert';
+      fileRevert.textContent = 'revert';
+      fileRevert.title = `Revert ${file.path} to its pre-run state`;
+      fileRevert.addEventListener('click', async () => {
+        fileRevert.disabled = true;
+        fileRevert.textContent = '…';
+        try {
+          const result = await window.yolo.revertCheckpointFile(state.activeSessionId, event.checkpointId, file.absolutePath);
+          fileRevert.textContent = result?.removed ? 'removed' : 'reverted';
+          setStatus(`Reverted ${file.path}.`);
+        } catch (error) {
+          fileRevert.textContent = 'revert';
+          fileRevert.disabled = false;
+          setStatus(displayError(error));
+        }
+      });
+      line.appendChild(fileRevert);
+    }
+    list.appendChild(line);
+  }
+  if ((event.files || []).length > 12) {
+    const more = document.createElement('div');
+    more.className = 'run-changes-file more';
+    more.textContent = `+${event.files.length - 12} more…`;
+    list.appendChild(more);
+  }
+  root.appendChild(list);
+
+  if (event.checkpointId) {
+    const revert = document.createElement('button');
+    revert.type = 'button';
+    revert.className = 'diff-revert-btn run-changes-revert';
+    revert.textContent = 'Revert all changes';
+    revert.addEventListener('click', async () => {
+      revert.disabled = true;
+      revert.textContent = 'Restoring…';
+      try {
+        const result = await window.yolo.restoreCheckpoint(state.activeSessionId, event.checkpointId);
+        if (result?.cancelled) {
+          revert.textContent = 'Revert all changes';
+          revert.disabled = false;
+          return;
+        }
+        revert.textContent = `Reverted ${result?.restored ?? 0} file(s)`;
+        setStatus('Run reverted. Ask the agent to re-read files before further edits.');
+      } catch (error) {
+        revert.textContent = 'Revert all changes';
+        revert.disabled = false;
+        setStatus(displayError(error));
+      }
+    });
+    root.appendChild(revert);
+  }
+
+  shell.activity.appendChild(root);
+  markAssistantHasActivity(shell);
+  scrollToBottom();
+}
+
+function openSaveSkillModal() {  if (!els.saveSkillModal || !window.yolo?.createSkillFromSession) return;
+  if (els.saveSkillStatus) els.saveSkillStatus.textContent = '';
+  if (els.skillNameInput) els.skillNameInput.value = '';
+  if (els.skillDescriptionInput) els.skillDescriptionInput.value = '';
+  els.saveSkillModal.classList.remove('hidden');
+  els.skillNameInput?.focus();
+}
+
+function closeSaveSkillModal() {
+  if (els.saveSkillModal) els.saveSkillModal.classList.add('hidden');
+}
+
+async function confirmSaveSkill() {
+  if (!els.skillNameInput || !els.confirmSaveSkillBtn) return;
+  const name = els.skillNameInput.value.trim();
+  const description = els.skillDescriptionInput?.value?.trim() || '';
+  if (!name) {
+    if (els.saveSkillStatus) els.saveSkillStatus.textContent = 'Give the skill a name first.';
+    els.skillNameInput.focus();
+    return;
+  }
+
+  els.confirmSaveSkillBtn.disabled = true;
+  if (els.saveSkillStatus) els.saveSkillStatus.textContent = 'Creating skill…';
+  try {
+    const result = await window.yolo.createSkillFromSession(state.activeSessionId, { name, description });
+    closeSaveSkillModal();
+    setStatus(`Skill "${result?.name || name}" saved to your YOLO Auto home — edit it in Settings → Skills.`);
+  } catch (error) {
+    if (els.saveSkillStatus) els.saveSkillStatus.textContent = displayError(error);
+  } finally {
+    els.confirmSaveSkillBtn.disabled = false;
+  }
+}
+
+function closeCheckpointsModal() {
+  if (els.checkpointsModal) els.checkpointsModal.classList.add('hidden');
+}
+
+async function renderCheckpoints() {
+  if (!els.checkpointsList) return;
+  if (els.checkpointsModal?.classList.contains('hidden')) return;
+
+  els.checkpointsList.innerHTML = '';
+  if (els.checkpointsStatus) els.checkpointsStatus.textContent = 'Loading checkpoints…';
+
+  let checkpoints = [];
+  try {
+    checkpoints = await window.yolo.listCheckpoints(state.activeSessionId) || [];
+  } catch (error) {
+    if (els.checkpointsStatus) els.checkpointsStatus.textContent = `Failed to load checkpoints: ${displayError(error)}`;
+    return;
+  }
+
+  if (els.checkpointsStatus) {
+    els.checkpointsStatus.textContent = checkpoints.length === 0
+      ? 'No checkpoints yet. One is created automatically the first time an agent run edits a file.'
+      : `${checkpoints.length} checkpoint(s) kept for this session (newest first, oldest pruned).`;
+  }
+
+  for (const checkpoint of checkpoints) {
+    els.checkpointsList.appendChild(createCheckpointItem(checkpoint));
+  }
+}
+
+function createCheckpointItem(checkpoint = {}) {
+  const root = document.createElement('div');
+  root.className = 'checkpoint-item';
+
+  const info = document.createElement('div');
+  info.className = 'checkpoint-info';
+  const title = document.createElement('div');
+  title.className = 'checkpoint-title';
+  title.textContent = checkpoint.label || 'Agent run';
+  const meta = document.createElement('div');
+  meta.className = 'checkpoint-meta';
+  const created = Array.isArray(checkpoint.files) ? checkpoint.files.filter((file) => !file.existed).length : 0;
+  meta.textContent = `${formatDateTime(checkpoint.createdAt)} · ${checkpoint.fileCount || 0} file(s)${created ? ` · ${created} created` : ''}`;
+  info.appendChild(title);
+  info.appendChild(meta);
+
+  if (Array.isArray(checkpoint.files) && checkpoint.files.length > 0) {
+    const files = document.createElement('div');
+    files.className = 'checkpoint-files';
+    for (const file of checkpoint.files.slice(0, 12)) {
+      const line = document.createElement('div');
+      line.className = 'checkpoint-file';
+      line.textContent = `${file.existed ? '✎' : '+'} ${shortenFilePath(file.path)}`;
+      files.appendChild(line);
+    }
+    if (checkpoint.files.length > 12) {
+      const more = document.createElement('div');
+      more.className = 'checkpoint-file more';
+      more.textContent = `+${checkpoint.files.length - 12} more…`;
+      files.appendChild(more);
+    }
+    info.appendChild(files);
+  }
+
+  const restore = document.createElement('button');
+  restore.type = 'button';
+  restore.className = 'button button-ghost checkpoint-restore-btn';
+  restore.textContent = 'Restore';
+  restore.addEventListener('click', async () => {
+    restore.disabled = true;
+    restore.textContent = 'Restoring…';
+    try {
+      const result = await window.yolo.restoreCheckpoint(state.activeSessionId, checkpoint.id);
+      if (result?.cancelled) {
+        restore.textContent = 'Restore';
+        restore.disabled = false;
+        return;
+      }
+      setStatus(`Restored ${result?.restored ?? 0} file(s), removed ${result?.removed ?? 0} created file(s).`);
+      restore.textContent = 'Restored';
+    } catch (error) {
+      restore.textContent = 'Restore';
+      restore.disabled = false;
+      setStatus(displayError(error));
+    }
+  });
+
+  root.appendChild(info);
+  root.appendChild(restore);
+  return root;
+}
+
+function shortenFilePath(value) {
+  const text = String(value || '');
+  return text.length > 72 ? `…${text.slice(-71)}` : text;
+}
+
 async function sendPrompt(providedText) {
   const text = (providedText ?? getPromptText()).trim();
-  if (!text || state.busy) return;
+  const images = [...(state.composerImages || [])];
+  if ((!text && images.length === 0) || state.busy) return;
 
   const canSend = await ensureCanSendNow(text);
   if (!canSend) return;
@@ -2366,17 +3192,23 @@ async function sendPrompt(providedText) {
   state.busy = true;
   updateBusyUi();
   clearPrompt();
+  clearComposerImages();
   autoGrowPrompt();
   setStatus('Thinking…');
 
   removeWelcome();
-  const optimisticUser = addMessage('user', text);
+  const optimisticUser = addMessage('user', images.length > 0 ? `${text}${text ? ' ' : ''}[🖼 ${images.length} image${images.length > 1 ? 's' : ''} attached]`.trim() : text);
   state.currentAssistant = addAssistantShell();
   let runCancelled = false;
 
   try {
-    updateLocalSessionAfterSend(text, runSessionId);
-    const response = await window.yolo.sendMessage(runSessionId, text);
+    updateLocalSessionAfterSend(text || 'Image message', runSessionId);
+    const response = await window.yolo.sendMessage(
+      runSessionId,
+      text,
+      images.length > 0 ? images : undefined,
+      state.agentMode !== 'chat' ? state.agentMode : undefined
+    );
     if (state.activeSessionId === runSessionId && response?.content && state.currentAssistant && isAssistantShellEmpty(state.currentAssistant)) {
       setAssistantContent(state.currentAssistant, response.content || '(no response)');
     }
@@ -2411,6 +3243,8 @@ async function sendPrompt(providedText) {
     });
     if (state.activeSessionId === runSessionId) {
       state.busy = false;
+      markAssistantStreaming(state.currentAssistant, false);
+      if (!runCancelled) flashRunComplete();
       state.currentAssistant = null;
       updateBusyUi();
       if (!els.statusText.textContent || isWorkingStatus(els.statusText.textContent)) setStatus(runCancelled ? 'Cancelled' : 'Ready');
@@ -2647,6 +3481,21 @@ function addAssistantShell() {
   const content = document.createElement('div');
   content.className = 'content';
 
+  const copyBtn = document.createElement('button');
+  copyBtn.type = 'button';
+  copyBtn.className = 'message-copy-btn';
+  copyBtn.textContent = 'Copy';
+  copyBtn.title = 'Copy the full reply as markdown';
+  copyBtn.addEventListener('click', async () => {
+    const raw = String(shell.historyItem?.content || content.textContent || '');
+    const ok = await copyTextToClipboard(raw);
+    copyBtn.textContent = ok ? 'Copied' : 'Failed';
+    setTimeout(() => {
+      copyBtn.textContent = 'Copy';
+    }, 1500);
+  });
+
+  bubble.appendChild(copyBtn);
   bubble.appendChild(thinking.root);
   bubble.appendChild(activity);
   bubble.appendChild(content);
@@ -2656,7 +3505,8 @@ function addAssistantShell() {
   const historyItem = recordHistoryItem({ type: 'assistant', content: '', thinking: '', tools: [], error: '' });
   scrollToBottom();
 
-  return { message, bubble, thinking: thinking.root, thinkingContent: thinking.content, activity, content, tools: new Map(), historyItem };
+  const shell = { message, bubble, thinking: thinking.root, thinkingContent: thinking.content, activity, content, tools: new Map(), historyItem };
+  return shell;
 }
 
 function ensureAssistantShell() {
@@ -2674,12 +3524,45 @@ function setAssistantThinking(shell, thinkingText) {
   shell.message.classList.add('has-thinking');
 }
 
+// Markdown re-rendering on every stream delta is O(text) per token, which
+// janks long outputs. Coalesce renders to at most one per frame window; the
+// trailing timer always flushes the final state.
+const STREAM_RENDER_INTERVAL_MS = 150;
+const streamRenderState = new WeakMap();
+
 function setAssistantContent(shell, contentText) {
   if (!shell?.content) return;
   const text = String(contentText || '');
   if (shell.message) shell.message.classList.toggle('goal', isGoalAssistantText(text));
-  setRenderedText(shell.content, text || '(no response)');
+  markAssistantStreaming(shell, true);
+  scheduleStreamRender(shell.content, text || '(no response)');
   if (shell.historyItem) shell.historyItem.content = text;
+}
+
+function scheduleStreamRender(element, text) {
+  const state = streamRenderState.get(element) || { lastRenderAt: 0, timer: null, text: '' };
+  state.text = text;
+  streamRenderState.set(element, state);
+
+  const elapsed = Date.now() - state.lastRenderAt;
+  if (state.timer) clearTimeout(state.timer);
+
+  if (elapsed >= STREAM_RENDER_INTERVAL_MS) {
+    flushStreamRender(element);
+    return;
+  }
+  state.timer = setTimeout(() => flushStreamRender(element), STREAM_RENDER_INTERVAL_MS - elapsed);
+}
+
+function flushStreamRender(element) {
+  const state = streamRenderState.get(element);
+  if (!state) return;
+  if (state.timer) {
+    clearTimeout(state.timer);
+    state.timer = null;
+  }
+  state.lastRenderAt = Date.now();
+  setRenderedText(element, state.text);
 }
 
 function markAssistantHasActivity(shell) {
@@ -2747,6 +3630,11 @@ function handleAgentEvent(event) {
     return;
   }
 
+  if (event.type === 'quota:snapshot') {
+    updateQuotaSnapshot(event.quota);
+    return;
+  }
+
   if (event.sessionId && event.sessionId !== state.activeSessionId) {
     return;
   }
@@ -2810,6 +3698,32 @@ function handleAgentEvent(event) {
     return;
   }
 
+  if (event.type === 'edit:review-request') {
+    renderEditReviewRequest(event);
+    return;
+  }
+
+  if (event.type === 'edit:review-settled') {
+    settleEditReviewCard(event);
+    return;
+  }
+
+  if (event.type === 'run:changes') {
+    renderRunChanges(event);
+    markExplorerDirty(event.files || []);
+    return;
+  }
+
+  if (event.type === 'checkpoint:created') {
+    pulseCheckpointControl();
+    return;
+  }
+
+  if (event.type === 'plan:update') {
+    renderPlanCard(event.plan);
+    return;
+  }
+
   if (event.type === 'tool:start') {
     const shell = ensureAssistantShell();
     upsertPendingTool(shell, event);
@@ -2836,6 +3750,7 @@ function handleAgentEvent(event) {
       item.root.title = 'Click to show or hide tool output';
       item.preview.textContent = event.result.preview;
     }
+    if (event.result?.fileChange) applyToolFileChange(item, event.result.fileChange);
     trackAssistantHistoryTool(shell, item, event, { status: ok ? 'ok' : 'error', result: event.result });
     scrollToBottom();
     return;
@@ -3019,7 +3934,414 @@ function applyToolHistoryState(item, tool = {}) {
       item.root.title = 'Click to show or hide tool output';
       item.preview.textContent = tool.result.preview;
     }
+    if (tool.result?.fileChange) applyToolFileChange(item, tool.result.fileChange);
   }
+}
+
+const DIFF_COLLAPSED_LINES = 16;
+
+// Renders a structured file change (from the tracked write/edit tools) as an
+// inline diff card with +/- coloring and a per-file revert control.
+function applyToolFileChange(item, fileChange) {
+  if (!item?.root || !fileChange || !fileChange.path) return;
+  item.root.classList.add('has-diff');
+
+  const existing = item.root.querySelector('.diff-card');
+  if (existing) existing.remove();
+
+  const card = document.createElement('div');
+  card.className = 'diff-card';
+
+  const header = document.createElement('div');
+  header.className = 'diff-header';
+
+  const title = document.createElement('span');
+  title.className = 'diff-file';
+  title.textContent = fileChange.path;
+  title.title = fileChange.absolutePath || fileChange.path;
+
+  const badge = document.createElement('span');
+  badge.className = `diff-badge ${fileChange.created ? 'created' : 'modified'}`;
+  badge.textContent = fileChange.binary ? 'binary' : fileChange.created ? 'created' : 'modified';
+
+  header.appendChild(title);
+  if (!fileChange.binary) {
+    const stats = document.createElement('span');
+    stats.className = 'diff-stats';
+    stats.innerHTML = `<span class="diff-added">+${formatCount(fileChange.added)}</span><span class="diff-removed">-${formatCount(fileChange.removed)}</span>`;
+    header.appendChild(stats);
+  }
+  header.appendChild(badge);
+
+  const revert = document.createElement('button');
+  revert.type = 'button';
+  revert.className = 'diff-revert-btn';
+  revert.textContent = 'Revert';
+  revert.hidden = !fileChange.checkpointId || !fileChange.absolutePath;
+  revert.addEventListener('click', async (event) => {
+    event.stopPropagation();
+    await revertFileFromDiff(item, fileChange, revert);
+  });
+  header.appendChild(revert);
+
+  card.appendChild(header);
+  card.appendChild(buildDiffBody(fileChange));
+  item.root.appendChild(card);
+}
+
+// Shared diff hunks renderer — used by applied-change cards and by the
+// review-before-apply card.
+function buildDiffBody(fileChange) {
+  const wrapper = document.createElement('div');
+  if (fileChange.binary || !Array.isArray(fileChange.hunks) || fileChange.hunks.length === 0) {
+    return wrapper;
+  }
+
+  const body = document.createElement('div');
+  body.className = 'diff-body';
+  let totalLines = 0;
+
+  for (const hunk of fileChange.hunks) {
+    const hunkEl = document.createElement('div');
+    hunkEl.className = 'diff-hunk';
+
+    const hunkHeader = document.createElement('div');
+    hunkHeader.className = 'diff-hunk-header';
+    hunkHeader.textContent = hunk.header || `@@ -${hunk.oldStart ?? 0} +${hunk.newStart ?? 0} @@`;
+    hunkEl.appendChild(hunkHeader);
+
+    const table = document.createElement('table');
+    table.className = 'diff-table';
+    for (const line of hunk.lines || []) {
+      totalLines += 1;
+      const row = document.createElement('tr');
+      row.className = `diff-line ${line.type === 'add' ? 'add' : line.type === 'del' ? 'del' : 'ctx'}`;
+
+      const oldNum = document.createElement('td');
+      oldNum.className = 'diff-line-num';
+      oldNum.textContent = line.oldNumber ?? '';
+
+      const newNum = document.createElement('td');
+      newNum.className = 'diff-line-num';
+      newNum.textContent = line.newNumber ?? '';
+
+      const sign = document.createElement('td');
+      sign.className = 'diff-line-sign';
+      sign.textContent = line.type === 'add' ? '+' : line.type === 'del' ? '-' : '';
+
+      const text = document.createElement('td');
+      text.className = 'diff-line-text';
+      text.textContent = line.text ?? '';
+
+      row.appendChild(oldNum);
+      row.appendChild(newNum);
+      row.appendChild(sign);
+      row.appendChild(text);
+      table.appendChild(row);
+    }
+    hunkEl.appendChild(table);
+    body.appendChild(hunkEl);
+  }
+
+  if (fileChange.truncated) {
+    const note = document.createElement('div');
+    note.className = 'diff-truncated';
+    note.textContent = 'Diff truncated — open the file to see all changes.';
+    body.appendChild(note);
+  }
+
+  if (totalLines > DIFF_COLLAPSED_LINES) {
+    body.classList.add('collapsed');
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'diff-toggle-btn';
+    const updateToggle = () => {
+      body.classList.toggle('collapsed', !body.dataset.expanded);
+      toggle.textContent = body.dataset.expanded ? 'Show less' : `Show all ${totalLines} diff lines`;
+    };
+    toggle.addEventListener('click', (event) => {
+      event.stopPropagation();
+      body.dataset.expanded = body.dataset.expanded === 'true' ? '' : 'true';
+      updateToggle();
+    });
+    updateToggle();
+    body.appendChild(toggle);
+  }
+
+  wrapper.appendChild(body);
+  return wrapper;
+}
+
+async function revertFileFromDiff(item, fileChange, button) {
+  if (!window.yolo?.revertCheckpointFile || !fileChange.checkpointId || !fileChange.absolutePath) return;
+  button.disabled = true;
+  button.textContent = 'Reverting…';
+  try {
+    const result = await window.yolo.revertCheckpointFile(state.activeSessionId, fileChange.checkpointId, fileChange.absolutePath);
+    if (result?.cancelled) {
+      button.textContent = 'Revert';
+      button.disabled = false;
+      return;
+    }
+    button.textContent = 'Reverted';
+    setStatus(`Reverted ${fileChange.path}. Ask the agent to re-read the file before further edits.`);
+  } catch (error) {
+    button.textContent = 'Revert';
+    button.disabled = false;
+    setStatus(displayError(error));
+  }
+}
+
+function formatCount(value) {
+  return Number.isFinite(Number(value)) ? Number(value) : '?';
+}
+
+// Review-before-apply: the run pauses on this card until the user decides.
+function renderEditReviewRequest(event = {}) {
+  const fileChange = event.fileChange || {};
+  const shell = ensureAssistantShell();
+  const toolItem = event.toolCallId ? shell.tools.get(event.toolCallId) : null;
+
+  const card = document.createElement('div');
+  card.className = 'edit-review-card';
+  card.dataset.reviewId = event.id || '';
+
+  const head = document.createElement('div');
+  head.className = 'edit-review-head';
+
+  const label = document.createElement('span');
+  label.className = 'edit-review-label';
+  label.textContent = 'Review before applying';
+
+  const title = document.createElement('span');
+  title.className = 'diff-file';
+  title.textContent = fileChange.path || 'file';
+  title.title = fileChange.absolutePath || fileChange.path;
+  head.appendChild(label);
+  head.appendChild(title);
+
+  const badge = document.createElement('span');
+  badge.className = `diff-badge ${fileChange.created ? 'created' : 'modified'}`;
+  badge.textContent = fileChange.binary ? 'binary' : fileChange.created ? 'create' : 'modify';
+  head.appendChild(badge);
+
+  if (!fileChange.binary) {
+    const stats = document.createElement('span');
+    stats.className = 'diff-stats';
+    stats.innerHTML = `<span class="diff-added">+${formatCount(fileChange.added)}</span><span class="diff-removed">-${formatCount(fileChange.removed)}</span>`;
+    head.appendChild(stats);
+  }
+  card.appendChild(head);
+
+  if (fileChange.note) {
+    const note = document.createElement('div');
+    note.className = 'edit-review-note';
+    note.textContent = fileChange.note;
+    card.appendChild(note);
+  }
+
+  card.appendChild(buildDiffBody(fileChange));
+
+  const actions = document.createElement('div');
+  actions.className = 'edit-review-actions';
+
+  const decide = (decision, buttons) => async () => {
+    for (const button of buttons) button.disabled = true;
+    try {
+      await window.yolo.decideEditReview(state.activeSessionId, event.id, decision);
+    } catch (error) {
+      setStatus(displayError(error));
+      for (const button of buttons) button.disabled = false;
+    }
+  };
+
+  const rejectBtn = document.createElement('button');
+  rejectBtn.type = 'button';
+  rejectBtn.className = 'button button-ghost edit-review-reject';
+  rejectBtn.textContent = 'Reject';
+  const acceptBtn = document.createElement('button');
+  acceptBtn.type = 'button';
+  acceptBtn.className = 'button button-primary';
+  acceptBtn.textContent = 'Accept';
+  const acceptAllBtn = document.createElement('button');
+  acceptAllBtn.type = 'button';
+  acceptAllBtn.className = 'button button-ghost';
+  acceptAllBtn.textContent = 'Accept all this run';
+  acceptAllBtn.title = 'Apply this edit and every remaining edit in this run without asking';
+
+  const buttons = [rejectBtn, acceptBtn, acceptAllBtn];
+  rejectBtn.addEventListener('click', decide('reject', buttons));
+  acceptBtn.addEventListener('click', decide('accept', buttons));
+  acceptAllBtn.addEventListener('click', decide('accept-all', buttons));
+
+  actions.appendChild(rejectBtn);
+  actions.appendChild(acceptAllBtn);
+  actions.appendChild(acceptBtn);
+  card.appendChild(actions);
+
+  if (toolItem?.root) {
+    toolItem.root.classList.add('has-review');
+    toolItem.root.appendChild(card);
+  } else {
+    shell.activity.appendChild(card);
+  }
+  markAssistantHasActivity(shell);
+  scrollToBottom();
+}
+
+function settleEditReviewCard(event = {}) {
+  const card = els.messages.querySelector(`.edit-review-card[data-review-id="${cssEscape(event.id || '')}"]`);
+  if (!card) return;
+
+  const actions = card.querySelector('.edit-review-actions');
+  if (actions) {
+    const verdict = document.createElement('div');
+    verdict.className = `edit-review-verdict ${event.decision === 'accept' ? 'accepted' : 'rejected'}`;
+    verdict.textContent = event.decision === 'accept'
+      ? 'Accepted — applying…'
+      : event.decision === 'cancelled' ? 'Cancelled' : 'Rejected — the agent will adjust';
+    actions.replaceWith(verdict);
+  }
+  card.classList.add('settled');
+  setTimeout(() => card.remove(), 4000);
+}
+
+function cssEscape(value) {
+  return String(value || '').replace(/[^a-zA-Z0-9_-]/g, '\\$&');
+}
+
+// ---- Plan card (Agent + Plan modes) ----
+// One card per plan, upserted by id into the current assistant turn: goal,
+// numbered steps with live state chips, and the approval gate in Plan mode.
+
+const PLAN_STEP_ICONS = { pending: 'circle', active: 'circle-half', done: 'check', failed: 'x', skipped: 'minus' };
+
+function renderPlanCard(plan = {}) {
+  if (!plan?.id) return;
+  const shell = ensureAssistantShell();
+  let card = els.messages.querySelector(`.plan-card[data-plan-id="${cssEscape(plan.id)}"]`);
+  if (!card) {
+    card = document.createElement('div');
+    card.className = 'plan-card';
+    card.dataset.planId = plan.id;
+    shell.activity.appendChild(card);
+    markAssistantHasActivity(shell);
+  }
+
+  card.innerHTML = '';
+  card.classList.toggle('awaiting', plan.status === 'awaiting-approval');
+
+  const head = document.createElement('div');
+  head.className = 'plan-head';
+  const label = document.createElement('span');
+  label.className = 'plan-label';
+  label.textContent = plan.mode === 'plan' ? 'Megaplan' : 'Execution plan';
+  const goal = document.createElement('span');
+  goal.className = 'plan-goal';
+  goal.textContent = plan.goal || 'Untitled plan';
+  head.appendChild(label);
+  head.appendChild(goal);
+  card.appendChild(head);
+
+  const list = document.createElement('ol');
+  list.className = 'plan-steps';
+  for (const step of plan.steps || []) {
+    const item = document.createElement('li');
+    item.className = `plan-step ${step.status}`;
+
+    const glyph = document.createElement('span');
+    glyph.className = 'plan-step-glyph';
+    glyph.innerHTML = icon(PLAN_STEP_ICONS[step.status] || 'circle');
+
+    const body = document.createElement('div');
+    body.className = 'plan-step-body';
+    const title = document.createElement('div');
+    title.className = 'plan-step-title';
+    title.textContent = step.title;
+    body.appendChild(title);
+    if (step.detail) {
+      const detail = document.createElement('div');
+      detail.className = 'plan-step-detail';
+      detail.textContent = step.detail;
+      body.appendChild(detail);
+    }
+    if (step.note) {
+      const note = document.createElement('div');
+      note.className = 'plan-step-note';
+      note.textContent = step.note;
+      body.appendChild(note);
+    }
+
+    item.appendChild(glyph);
+    item.appendChild(body);
+    list.appendChild(item);
+  }
+  card.appendChild(list);
+
+  const footer = document.createElement('div');
+  footer.className = 'plan-foot';
+  const totals = plan.totals || {};
+  const progress = document.createElement('span');
+  progress.className = 'plan-progress';
+  progress.textContent = `${totals.done || 0}/${totals.total || 0} done${totals.failed ? ` · ${totals.failed} failed` : ''}`;
+  footer.appendChild(progress);
+
+  if (plan.status === 'awaiting-approval') {
+    const actions = document.createElement('div');
+    actions.className = 'plan-actions';
+    const decide = (decision, buttons) => async () => {
+      for (const button of buttons) button.disabled = true;
+      try {
+        await window.yolo.decidePlanApproval(state.activeSessionId, plan.id, decision);
+        if (decision === 'revise') {
+          setPromptText('Revise the plan: ');
+          autoGrowPrompt();
+          focusPromptEnd();
+        }
+      } catch (error) {
+        setStatus(displayError(error));
+        for (const button of buttons) button.disabled = false;
+      }
+    };
+    const reviseBtn = document.createElement('button');
+    reviseBtn.type = 'button';
+    reviseBtn.className = 'button button-ghost';
+    reviseBtn.textContent = 'Revise';
+    const rejectBtn = document.createElement('button');
+    rejectBtn.type = 'button';
+    rejectBtn.className = 'button button-ghost plan-reject';
+    rejectBtn.textContent = 'Reject';
+    const approveBtn = document.createElement('button');
+    approveBtn.type = 'button';
+    approveBtn.className = 'button button-primary';
+    approveBtn.textContent = 'Approve & run';
+    const buttons = [reviseBtn, rejectBtn, approveBtn];
+    reviseBtn.addEventListener('click', decide('revise', buttons));
+    rejectBtn.addEventListener('click', decide('reject', buttons));
+    approveBtn.addEventListener('click', decide('approve', buttons));
+    actions.appendChild(reviseBtn);
+    actions.appendChild(rejectBtn);
+    actions.appendChild(approveBtn);
+    footer.appendChild(actions);
+  } else if (plan.status === 'running') {
+    const status = document.createElement('span');
+    status.className = 'plan-status-chip running';
+    status.textContent = 'executing';
+    footer.appendChild(status);
+  } else if (plan.status === 'done') {
+    const status = document.createElement('span');
+    status.className = 'plan-status-chip done';
+    status.textContent = 'complete';
+    footer.appendChild(status);
+  } else if (plan.status === 'rejected') {
+    const status = document.createElement('span');
+    status.className = 'plan-status-chip rejected';
+    status.textContent = 'rejected';
+    footer.appendChild(status);
+  }
+  card.appendChild(footer);
+
+  scrollToBottom();
 }
 
 function createToolItem(event) {
@@ -3131,7 +4453,19 @@ function displayToolName(name) {
   if (name === 'web_search') return 'web search';
   if (name === 'get_web') return 'get web';
   if (name === 'browser') return 'browser';
+  if (name === 'git_commit') return 'git commit';
+  if (name === 'search_symbols') return 'symbol search';
+  if (name === 'spawn_agent') return 'subagent';
+  if (name === 'plan_submit') return 'plan';
+  if (name === 'plan_update') return 'plan step';
+  if (name === 'code_search') return 'code search';
+  if (name === 'read_section') return 'read section';
+  if (name === 'find_and_read') return 'find + read';
   if (name === 'exec') return 'run';
+  if (String(name || '').startsWith('mcp__')) {
+    const parts = String(name).split('__');
+    return `mcp: ${parts[1] || 'server'}/${parts.slice(2).join('__') || 'tool'}`;
+  }
   return name || 'action';
 }
 
@@ -3157,17 +4491,306 @@ async function openSettings(tab = 'model') {
   updateApiKeyUi();
   els.modelInput.value = state.settings.model || '';
   els.settingsThinkingLevelInput.value = normalizeThinkingLevel(state.settings.thinkingLevel);
+  if (els.editReviewInput) els.editReviewInput.value = state.settings.editReview === 'review' ? 'review' : 'auto';
+  const contextManagement = state.settings.contextManagement || {};
+  if (els.contextWindowSelect) {
+    els.contextWindowSelect.value = ['128k', '256k', 'custom'].includes(contextManagement.preset) ? contextManagement.preset : 'auto';
+    syncCustomContextField();
+  }
+  if (els.customContextWindowInput) {
+    els.customContextWindowInput.value = contextManagement.preset === 'custom' && contextManagement.contextWindow
+      ? String(contextManagement.contextWindow)
+      : '';
+  }
+  if (els.maxTokensInput) {
+    els.maxTokensInput.value = contextManagement.maxTokens ? String(contextManagement.maxTokens) : '';
+  }
+  if (els.smartContextInput) els.smartContextInput.checked = state.settings.smartContext !== false;
+  if (els.sharpModeInput) els.sharpModeInput.checked = state.settings.sharpMode === 'on';
+  renderUsageInsights();
   if (els.compatibilityPresetInput) els.compatibilityPresetInput.value = normalizeCompatibilityPreset(state.settings.compatibilityPreset);
   if (els.maxConcurrencyInput) els.maxConcurrencyInput.value = normalizeMaxConcurrency(state.settings.maxConcurrency);
+  renderQuotaSettings();
   const compaction = normalizeCompactionSettings(state.settings.compaction);
   if (els.compactionEnabledInput) els.compactionEnabledInput.checked = compaction.enabled;
   if (els.compactionReserveTokensInput) els.compactionReserveTokensInput.value = compaction.reserveTokens;
   if (els.compactionKeepRecentTokensInput) els.compactionKeepRecentTokensInput.value = compaction.keepRecentTokens;
   if (els.guardrailsModeInput) els.guardrailsModeInput.value = getGuardrailsMode();
   renderToolsPane();
-  els.settingsModal.classList.remove('hidden');
+  // Settings is an embedded page in the main area, not a modal.
+  if (els.settingsPage) els.settingsPage.classList.remove('hidden');
+  if (els.chatPage) els.chatPage.classList.add('hidden');
   await setSettingsTab(typeof tab === 'string' ? tab : 'model');
   if (tab === 'model') els.apiBaseUrlInput.focus();
+}
+
+// Renderer-local mirror of the main-process context-management normalizer
+// (the sandboxed renderer cannot require settings.js).
+function normalizeContextManagement(value = {}) {
+  const raw = String(value?.preset ?? '').trim().toLowerCase();
+  const preset = ['auto', '128k', '256k', 'custom'].includes(raw) ? raw : 'auto';
+  let contextWindow = null;
+  let maxTokens = null;
+  if (preset === 'custom') {
+    const window = Number.parseInt(String(value?.contextWindow ?? ''), 10);
+    if (Number.isFinite(window)) contextWindow = Math.min(2_000_000, Math.max(16_000, window));
+  }
+  const tokens = Number.parseInt(String(value?.maxTokens ?? ''), 10);
+  if (Number.isFinite(tokens)) maxTokens = Math.min(131_072, Math.max(1_024, tokens));
+  return { preset, contextWindow, maxTokens };
+}
+
+function syncCustomContextField() {
+  if (!els.customContextWindowField || !els.contextWindowSelect) return;
+  els.customContextWindowField.hidden = els.contextWindowSelect.value !== 'custom';
+}
+
+function collectContextManagementFromUi() {
+  const preset = ['128k', '256k', 'custom'].includes(els.contextWindowSelect?.value) ? els.contextWindowSelect.value : 'auto';
+  const maxTokens = Number.parseInt(String(els.maxTokensInput?.value || ''), 10);
+  const customWindow = Number.parseInt(String(els.customContextWindowInput?.value || ''), 10);
+  return normalizeContextManagement({
+    preset,
+    ...(preset === 'custom' && Number.isFinite(customWindow) ? { contextWindow: customWindow } : {}),
+    ...(Number.isFinite(maxTokens) ? { maxTokens } : {})
+  });
+}
+
+// Usage insights: 24-hour local histogram with peak detection, rendered as
+// a compact bar strip. All data is local.
+async function renderUsageInsights() {
+  if (!els.usageInsightsBody || !window.yolo?.getUsageInsights) return;
+  let insights;
+  try {
+    insights = await window.yolo.getUsageInsights();
+  } catch {
+    els.usageInsightsBody.textContent = 'Usage data is not available yet.';
+    return;
+  }
+
+  if (!insights || insights.totalRuns === 0) {
+    els.usageInsightsBody.textContent = 'No runs recorded yet — this fills in as you use the agent.';
+    return;
+  }
+
+  const max = Math.max(...insights.histogram.map((bucket) => bucket.tokens), 1);
+  const bars = insights.histogram.map((bucket) => {
+    const height = Math.max(bucket.tokens > 0 ? 8 : 2, Math.round((bucket.tokens / max) * 56));
+    const isPeak = insights.peakHours.some((peak) => peak.hour === bucket.hour);
+    return `<div class="usage-bar-col" title="${String(bucket.hour).padStart(2, '0')}:00 — ${formatTokenMetric(bucket.tokens)} tokens · ${bucket.runs} run(s)"><div class="usage-bar${isPeak ? ' peak' : ''}" style="height:${height}px"></div></div>`;
+  }).join('');
+
+  const peaks = insights.peakHours
+    .map((peak) => formatHourLabel(peak.hour))
+    .join(' · ');
+  els.usageInsightsBody.innerHTML = `
+    <div class="usage-bars" role="img" aria-label="Token usage by hour of day">${bars}</div>
+    <div class="usage-summary">${insights.totalRuns} run(s) · ${formatTokenMetric(insights.totalTokens)} tokens all-time · <strong>peak: ${peaks || '—'}</strong></div>
+  `;
+}
+
+function formatHourLabel(hour) {
+  const number = Number(hour);
+  if (!Number.isFinite(number)) return '—';
+  if (number === 0) return '12am';
+  if (number === 12) return '12pm';
+  return number < 12 ? `${number}am` : `${number - 12}pm`;
+}
+
+// ---- Workspace explorer (Kern-style panel) ----
+// Cache + full re-render: expanded dirs are the source of truth, listings
+// are cached per path, and one render pass draws the whole visible tree.
+// Agent-edited files carry a dirty dot; clicking a file opens the read-only
+// syntax-highlighted viewer.
+
+// Side-panel view switching (activity rail): sessions or the file explorer.
+function setSideView(view) {
+  const target = view === 'files' ? 'files' : 'sessions';
+  const showFiles = target === 'files';
+  if (els.sideSessions) els.sideSessions.classList.toggle('hidden', showFiles);
+  if (els.explorerPanel) els.explorerPanel.classList.toggle('hidden', !showFiles);
+  if (els.railSessionsViewBtn) els.railSessionsViewBtn.classList.toggle('active', !showFiles);
+  if (els.railFilesViewBtn) els.railFilesViewBtn.classList.toggle('active', showFiles);
+  state.explorer.open = showFiles;
+  if (els.explorerToggleBtn) els.explorerToggleBtn.classList.toggle('active', showFiles);
+  if (showFiles && state.explorer.cache.size === 0) refreshExplorer({ deep: true });
+}
+
+function toggleExplorerPanel() {
+  setSideView(state.explorer.open ? 'sessions' : 'files');
+}
+
+async function refreshExplorer({ deep = false } = {}) {
+  if (!state.explorer.open || !els.explorerTree || !window.yolo?.explorerListDir) return;
+  if (els.explorerWorkspaceName) {
+    const workspace = state.workspaceRoot || '';
+    els.explorerWorkspaceName.textContent = workspace ? String(workspace).split('/').pop() : '';
+    els.explorerWorkspaceName.title = workspace;
+  }
+  if (deep) {
+    state.explorer.expanded = new Set();
+    state.explorer.dirty = new Set();
+    state.explorer.cache = new Map();
+  }
+
+  // (Re)fetch every visible directory — root plus each expanded one.
+  const paths = ['', ...state.explorer.expanded];
+  await Promise.all(paths.map(async (dirPath) => {
+    if (state.explorer.cache.has(dirPath)) return;
+    try {
+      const result = await window.yolo.explorerListDir(state.activeSessionId, dirPath);
+      state.explorer.cache.set(dirPath, result?.ok ? result : { ok: false, error: result?.error || 'unreadable' });
+    } catch (error) {
+      state.explorer.cache.set(dirPath, { ok: false, error: displayError(error) });
+    }
+  }));
+  renderExplorerTree();
+}
+
+function renderExplorerTree() {
+  if (!els.explorerTree) return;
+  els.explorerTree.innerHTML = '';
+  appendExplorerDir(els.explorerTree, '', 0);
+}
+
+function appendExplorerDir(host, dirPath, depth) {
+  const listing = state.explorer.cache.get(dirPath || '');
+  if (!listing) return;
+
+  if (!listing.ok) {
+    const error = document.createElement('div');
+    error.className = 'explorer-error';
+    error.textContent = listing.error;
+    host.appendChild(error);
+    return;
+  }
+  if (listing.entries.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'explorer-empty';
+    empty.textContent = '(empty)';
+    empty.style.paddingLeft = `${8 + depth * 14}px`;
+    host.appendChild(empty);
+    return;
+  }
+
+  for (const entry of listing.entries) {
+    const row = document.createElement('div');
+    row.className = `explorer-row ${entry.kind}`;
+    row.setAttribute('role', 'treeitem');
+    row.dataset.path = entry.path;
+    row.style.paddingLeft = `${6 + depth * 14}px`;
+
+    const caret = document.createElement('span');
+    caret.className = 'explorer-caret leaf';
+    if (entry.kind === 'dir') {
+      caret.classList.remove('leaf');
+      caret.classList.toggle('open', state.explorer.expanded.has(entry.path));
+      caret.innerHTML = icon('chevron-right');
+    }
+
+    const name = document.createElement('span');
+    name.className = 'explorer-row-name';
+    name.textContent = entry.name;
+    row.appendChild(caret);
+    row.appendChild(name);
+
+    if (entry.kind === 'file' && state.explorer.dirty.has(entry.path)) {
+      const dot = document.createElement('span');
+      dot.className = 'explorer-dirty';
+      dot.title = 'Changed by the agent this session';
+      row.appendChild(dot);
+    }
+    if (entry.path === state.explorer.activePath) row.classList.add('active');
+
+    row.addEventListener('click', () => {
+      if (entry.kind === 'dir') toggleExplorerDir(entry.path);
+      else openFileViewer(entry.path);
+    });
+    host.appendChild(row);
+
+    if (entry.kind === 'dir' && state.explorer.expanded.has(entry.path)) {
+      const childHost = document.createElement('div');
+      childHost.className = 'explorer-dir';
+      host.appendChild(childHost);
+      appendExplorerDir(childHost, entry.path, depth + 1);
+    }
+  }
+}
+
+async function toggleExplorerDir(dirPath) {
+  if (state.explorer.expanded.has(dirPath)) {
+    state.explorer.expanded.delete(dirPath);
+    renderExplorerTree();
+    return;
+  }
+  state.explorer.expanded.add(dirPath);
+  await refreshExplorer({ deep: false });
+}
+
+async function openFileViewer(relativePath) {
+  if (!window.yolo?.explorerReadFile) return;
+  state.explorer.activePath = relativePath;
+  renderExplorerTree();
+
+  if (!els.fileViewerModal) return;
+  els.fileViewerModal.classList.remove('hidden');
+  if (els.fileViewerBody) els.fileViewerBody.innerHTML = '<div class="explorer-empty">Reading…</div>';
+
+  let result;
+  try {
+    result = await window.yolo.explorerReadFile(state.activeSessionId, relativePath);
+  } catch (error) {
+    if (els.fileViewerBody) els.fileViewerBody.innerHTML = `<div class="explorer-error">${escapeHtml(displayError(error))}</div>`;
+    return;
+  }
+  if (!els.fileViewerBody) return;
+
+  if (!result?.ok) {
+    els.fileViewerBody.innerHTML = `<div class="explorer-error">${escapeHtml(result?.error || 'unreadable')}</div>`;
+    return;
+  }
+
+  const extension = relativePath.split('.').pop() || '';
+  const highlighted = YoloHighlight.highlightCode(result.text, extension);
+  els.fileViewerBody.innerHTML = `
+    <div class="file-meta">${escapeHtml(relativePath)} · ${result.lines} lines · ${formatTokenMetric(result.bytes)} bytes</div>
+    <pre><code>${highlighted}</code></pre>
+    <div class="file-actions">
+      <button type="button" class="button button-ghost" id="fileMentionBtn">Insert @mention</button>
+      <button type="button" class="button button-ghost" id="fileCopyBtn">Copy contents</button>
+    </div>
+  `;
+  els.fileViewerBody.querySelector('#fileMentionBtn')?.addEventListener('click', () => {
+    const current = getPromptText().trimEnd();
+    setPromptText(`${current}${current ? ' ' : ''}@${relativePath} `);
+    autoGrowPrompt();
+    focusPromptEnd();
+    closeFileViewer();
+    setStatus(`@${relativePath} added to your prompt`);
+  });
+  const copyBtn = els.fileViewerBody.querySelector('#fileCopyBtn');
+  copyBtn?.addEventListener('click', async () => {
+    const ok = await copyTextToClipboard(result.text);
+    copyBtn.textContent = ok ? 'Copied' : 'Failed';
+    setTimeout(() => { copyBtn.textContent = 'Copy contents'; }, 1500);
+  });
+}
+
+function closeFileViewer() {
+  if (els.fileViewerModal) els.fileViewerModal.classList.add('hidden');
+  state.explorer.activePath = '';
+}
+
+function markExplorerDirty(files = []) {
+  let changed = false;
+  for (const file of files) {
+    const relative = String(file?.path || '');
+    if (relative && !state.explorer.dirty.has(relative)) {
+      state.explorer.dirty.add(relative);
+      changed = true;
+    }
+  }
+  if (changed && state.explorer.open) refreshExplorer({ deep: true });
 }
 
 function isSettingsTabActive(tab) {
@@ -3175,7 +4798,7 @@ function isSettingsTabActive(tab) {
 }
 
 async function setSettingsTab(tab = 'model', options = {}) {
-  const nextTab = ['model', 'skills', 'tools', 'appearance', 'logs'].includes(tab) ? tab : 'model';
+  const nextTab = ['model', 'skills', 'mcp', 'tools', 'appearance', 'logs'].includes(tab) ? tab : 'model';
   els.settingsTabs.forEach((button) => {
     const active = button.dataset.settingsTab === nextTab;
     button.classList.toggle('active', active);
@@ -3187,9 +4810,195 @@ async function setSettingsTab(tab = 'model', options = {}) {
     panel.classList.toggle('hidden', !active);
   });
 
-  if (nextTab === 'skills' && options.loadSkills !== false) await loadSkillsPane();
+  if (nextTab === 'skills' && options.loadSkills !== false) {
+    await loadSkillsPane();
+    if (els.skillsSearchInput && !options.skipFocus) els.skillsSearchInput.focus();
+  }
+  if (nextTab === 'mcp') await loadMcpPane();
   if (nextTab === 'tools') renderToolsPane();
   if (nextTab === 'logs') renderUpdateStatus();
+}
+
+async function loadMcpPane() {
+  if (!els.mcpList || !window.yolo?.listMcpServers) return;
+  if (els.mcpStatus) els.mcpStatus.textContent = 'Scanning MCP configs…';
+  els.mcpList.innerHTML = '';
+  let servers = [];
+  try {
+    servers = await window.yolo.listMcpServers(state.activeSessionId) || [];
+  } catch (error) {
+    if (els.mcpStatus) els.mcpStatus.textContent = `Failed to scan MCP configs: ${displayError(error)}`;
+    return;
+  }
+  renderMcpList(servers);
+}
+
+function renderMcpList(servers = []) {
+  if (els.mcpStatus) {
+    if (servers.length === 0) {
+      els.mcpStatus.textContent = 'No MCP servers found. Add a server to Claude Desktop, Cursor, VS Code, or a .mcp.json file and press Refresh.';
+    } else {
+      const enabledCount = servers.filter((server) => server.enabled).length;
+      const sourceLabels = [...new Set(servers.flatMap((server) => (server.sources || []).map((source) => source.label)))];
+      els.mcpStatus.textContent = `Found ${servers.length} server(s) from ${sourceLabels.join(', ')}. ${enabledCount} enabled — enabled servers connect when sessions start.`;
+    }
+  }
+
+  els.mcpList.innerHTML = '';
+  for (const server of servers) els.mcpList.appendChild(createMcpServerItem(server));
+  if (els.enableAllMcpBtn) els.enableAllMcpBtn.disabled = servers.every((server) => server.enabled);
+}
+
+function createMcpServerItem(server) {
+  const root = document.createElement('div');
+  root.className = `mcp-item${server.enabled ? ' enabled' : ''}`;
+
+  const info = document.createElement('div');
+  info.className = 'mcp-info';
+
+  const titleRow = document.createElement('div');
+  titleRow.className = 'mcp-title-row';
+  const title = document.createElement('strong');
+  title.className = 'mcp-name';
+  title.textContent = server.name;
+  titleRow.appendChild(title);
+  for (const source of (server.sources || []).slice(0, 3)) {
+    const badge = document.createElement('span');
+    badge.className = 'mcp-source-badge';
+    badge.textContent = source.label + (source.scope === 'project' ? ' · project' : '');
+    titleRow.appendChild(badge);
+  }
+  const transport = document.createElement('span');
+  transport.className = `mcp-transport mcp-transport-${server.transport}`;
+  transport.textContent = server.transport;
+  titleRow.appendChild(transport);
+  info.appendChild(titleRow);
+
+  const detail = document.createElement('div');
+  detail.className = 'mcp-detail';
+  detail.textContent = server.transport === 'stdio'
+    ? [server.command, server.argsPreview].filter(Boolean).join(' ')
+    : server.url;
+  info.appendChild(detail);
+
+  if (server.hasSecrets) {
+    const secrets = document.createElement('div');
+    secrets.className = 'mcp-note';
+    secrets.textContent = `Uses ${server.headerKeys.length || server.envKeys.length} credential value(s) — kept local, never shown.`;
+    info.appendChild(secrets);
+  }
+  if (server.unresolvedEnv) {
+    const unresolved = document.createElement('div');
+    unresolved.className = 'mcp-note warn';
+    unresolved.textContent = 'Has unresolved $ENV references — set the variable before enabling.';
+    info.appendChild(unresolved);
+  }
+
+  const statusLine = document.createElement('div');
+  statusLine.className = 'mcp-probe-status';
+  info.appendChild(statusLine);
+
+  // Server-defined prompt templates: one click loads the rendered text
+  // into the composer for review.
+  const promptRow = document.createElement('div');
+  promptRow.className = 'mcp-prompt-row hidden';
+  info.appendChild(promptRow);
+
+  const renderPromptChips = (promptNames) => {
+    promptRow.innerHTML = '';
+    promptRow.classList.toggle('hidden', !promptNames?.length);
+    for (const promptName of promptNames || []) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'mcp-prompt-chip';
+      chip.textContent = `/${promptName}`;
+      chip.title = `Load the "${promptName}" prompt from ${server.name} into the composer`;
+      chip.addEventListener('click', async () => {
+        chip.disabled = true;
+        try {
+          const result = await window.yolo.getMcpPrompt(state.activeSessionId, server.name, promptName);
+          if (result?.ok && result.text) {
+            setPromptText(result.text);
+            autoGrowPrompt();
+            focusPromptEnd();
+            setStatus(`Loaded MCP prompt "${promptName}" — review and send.`);
+            closeSettings();
+          } else {
+            setStatus(result?.error ? `Prompt failed: ${result.error}` : 'This prompt has no text content.');
+          }
+        } catch (error) {
+          setStatus(displayError(error));
+        } finally {
+          chip.disabled = false;
+        }
+      });
+      promptRow.appendChild(chip);
+    }
+  };
+
+  const controls = document.createElement('div');
+  controls.className = 'mcp-controls';
+  const probeBtn = document.createElement('button');
+  probeBtn.type = 'button';
+  probeBtn.className = 'button button-ghost';
+  probeBtn.textContent = 'Test';
+  probeBtn.addEventListener('click', async () => {
+    probeBtn.disabled = true;
+    statusLine.textContent = 'Connecting…';
+    statusLine.className = 'mcp-probe-status busy';
+    try {
+      const result = await window.yolo.probeMcpServer(state.activeSessionId, server.name);
+      if (result?.ok) {
+        statusLine.className = 'mcp-probe-status ok';
+        const extras = [
+          result.resourceCount ? `${result.resourceCount} resource(s)` : '',
+          result.promptNames?.length ? `${result.promptNames.length} prompt(s)` : ''
+        ].filter(Boolean).join(' · ');
+        statusLine.textContent = `Connected — ${result.toolNames.length} tool(s)${extras ? ` · ${extras}` : ''}${result.serverInfo?.name ? ` · ${result.serverInfo.name}` : ''}: ${result.toolNames.slice(0, 8).join(', ')}${result.toolNames.length > 8 ? '…' : ''}`;
+        renderPromptChips(result.promptNames || []);
+      } else {
+        statusLine.className = 'mcp-probe-status error';
+        statusLine.textContent = result?.error || 'Connection failed.';
+      }
+    } catch (error) {
+      statusLine.className = 'mcp-probe-status error';
+      statusLine.textContent = displayError(error);
+    } finally {
+      probeBtn.disabled = false;
+    }
+  });
+  controls.appendChild(probeBtn);
+
+  const toggleLabel = document.createElement('label');
+  toggleLabel.className = 'toggle';
+  toggleLabel.title = 'Enable this MCP server for new agent sessions';
+  const toggleInput = document.createElement('input');
+  toggleInput.type = 'checkbox';
+  toggleInput.checked = !!server.enabled;
+  toggleInput.addEventListener('change', async () => {
+    toggleInput.disabled = true;
+    statusLine.textContent = toggleInput.checked ? 'Enabling…' : 'Disabling…';
+    try {
+      const servers = await window.yolo.setMcpServerEnabled(state.activeSessionId, server.name, toggleInput.checked);
+      renderMcpList(Array.isArray(servers) ? servers : []);
+      setStatus(toggleInput.checked ? `MCP server "${server.name}" enabled — its tools join new sessions` : `MCP server "${server.name}" disabled`);
+    } catch (error) {
+      toggleInput.checked = !toggleInput.checked;
+      statusLine.textContent = displayError(error);
+    } finally {
+      toggleInput.disabled = false;
+    }
+  });
+  const slider = document.createElement('span');
+  slider.className = 'toggle-slider';
+  slider.setAttribute('aria-hidden', 'true');
+  toggleLabel.appendChild(toggleInput);
+  toggleLabel.appendChild(slider);
+  controls.appendChild(toggleLabel);
+
+  root.appendChild(info);
+  root.appendChild(controls);
+  return root;
 }
 
 async function openLogs() {
@@ -3245,7 +5054,9 @@ function renderUpdateStatus() {
 }
 
 function closeSettings() {
-  els.settingsModal.classList.add('hidden');
+  if (els.settingsPage) els.settingsPage.classList.add('hidden');
+  if (els.chatPage) els.chatPage.classList.remove('hidden');
+  els.promptInput?.focus();
 }
 
 function toggleTheme() {
@@ -3260,12 +5071,98 @@ function applyTheme(theme) {
   if (els.themeToggleBtn) {
     const isLight = state.theme === 'light';
     const label = isLight ? 'Switch to dark mode' : 'Switch to light mode';
-    const status = els.themeToggleBtn.querySelector('span');
-    if (status) status.textContent = isLight ? 'Light mode' : 'Dark mode';
-    else els.themeToggleBtn.textContent = isLight ? 'Light mode' : 'Dark mode';
+    const statusText = isLight ? 'Light mode' : 'Dark mode';
+    const railStatus = els.themeToggleBtn.querySelector('#themeToggleStatus');
+    if (railStatus) railStatus.textContent = statusText;
     els.themeToggleBtn.title = label;
     els.themeToggleBtn.setAttribute('aria-label', label);
     els.themeToggleBtn.setAttribute('aria-pressed', String(isLight));
+  }
+  if (els.appearanceThemeStatus) {
+    els.appearanceThemeStatus.textContent = state.theme === 'light' ? 'Light mode' : 'Dark mode';
+  }
+}
+
+// ---- Concurrency & plan (yolo-auto unit budget) ----
+
+function normalizeQuotaSettingsLocal(value = {}) {
+  const mode = value?.mode === 'manual' ? 'manual' : 'auto';
+  const plan = ['auto-detect', 'starter', 'builder', 'pro', 'custom'].includes(value?.plan) ? value.plan : 'auto-detect';
+  const customUnits = Math.min(16, Math.max(1, Math.round(Number(value?.customUnits) || 2)));
+  return { mode, plan, customUnits };
+}
+
+function collectQuotaSettingsFromUi() {
+  const mode = els.quotaModeManualBtn?.classList.contains('active') ? 'manual' : 'auto';
+  const plan = ['auto-detect', 'starter', 'builder', 'pro', 'custom'].includes(els.quotaPlanSelect?.value)
+    ? els.quotaPlanSelect.value
+    : 'auto-detect';
+  const customUnits = Math.min(16, Math.max(1, Math.round(Number(els.quotaCustomUnitsInput?.value) || 2)));
+  return { mode, plan, customUnits };
+}
+
+function setQuotaMode(mode) {
+  const isAuto = mode !== 'manual';
+  if (els.quotaModeAutoBtn) els.quotaModeAutoBtn.classList.toggle('active', isAuto);
+  if (els.quotaModeManualBtn) els.quotaModeManualBtn.classList.toggle('active', !isAuto);
+  if (els.quotaModeAutoBtn) els.quotaModeAutoBtn.setAttribute('aria-selected', String(isAuto));
+  if (els.quotaModeManualBtn) els.quotaModeManualBtn.setAttribute('aria-selected', String(!isAuto));
+  if (els.quotaAutoPane) els.quotaAutoPane.hidden = !isAuto;
+  if (els.quotaManualNote) els.quotaManualNote.hidden = isAuto;
+}
+
+function renderQuotaSettings() {
+  const quota = normalizeQuotaSettingsLocal(state.settings.quota);
+  const isAuto = quota.mode === 'auto';
+  if (els.quotaModeAutoBtn) els.quotaModeAutoBtn.classList.toggle('active', isAuto);
+  if (els.quotaModeManualBtn) els.quotaModeManualBtn.classList.toggle('active', !isAuto);
+  if (els.quotaModeAutoBtn) els.quotaModeAutoBtn.setAttribute('aria-selected', String(isAuto));
+  if (els.quotaModeManualBtn) els.quotaModeManualBtn.setAttribute('aria-selected', String(!isAuto));
+  if (els.quotaAutoPane) els.quotaAutoPane.hidden = !isAuto;
+  if (els.quotaManualNote) els.quotaManualNote.hidden = isAuto;
+  if (els.quotaPlanSelect) els.quotaPlanSelect.value = quota.plan;
+  if (els.quotaCustomUnitsField) els.quotaCustomUnitsField.hidden = quota.plan !== 'custom';
+  if (els.quotaCustomUnitsInput) els.quotaCustomUnitsInput.value = String(quota.customUnits);
+  if (state.quota) updateQuotaSummaryLine(state.quota);
+}
+
+function updateQuotaSummaryLine(quota) {
+  if (!els.quotaUsageSummary || !quota) return;
+  const project = quota.usage?.projectName ? `${quota.usage.projectName} · ` : '';
+  const budget = quota.mode === 'auto' ? `Unit budget: ${quota.budget}` : 'Manual mode';
+  let usage = '';
+  const u = quota.usage;
+  if (u?.requests && typeof u.requests === 'object') {
+    const total = u.requests.total ?? u.requests.count;
+    if (total !== undefined && total !== null) usage += ` · ${total} requests`;
+  } else if (typeof u?.requests === 'number') {
+    usage += ` · ${u.requests} requests`;
+  }
+  if (u?.tokens && typeof u.tokens === 'object') {
+    const total = u.tokens.total ?? u.tokens.count;
+    if (total !== undefined && total !== null) usage += ` · ${total} tokens`;
+  } else if (typeof u?.tokens === 'number') {
+    usage += ` · ${u.tokens} tokens`;
+  }
+  const status = quota.mode !== 'auto'
+    ? ''
+    : quota.usageError
+      ? ` (${quota.usageError})`
+      : u?.plan ? '' : ' (plan not detected yet — assuming Builder)';
+  els.quotaUsageSummary.textContent = `${project}${quota.planLabel ?? ''} · ${budget}${usage}${status}`.trim();
+}
+
+function updateQuotaSnapshot(quota) {
+  if (!quota) return;
+  state.quota = quota;
+  updateQuotaSummaryLine(quota);
+  if (els.quotaUsageText) {
+    const show = quota.mode === 'auto';
+    els.quotaUsageText.hidden = !show;
+    if (show) {
+      const queued = quota.queued > 0 ? ` +${quota.queued}` : '';
+      els.quotaUsageText.textContent = `u ${quota.activeUnits}/${quota.budget}${queued}`;
+    }
   }
 }
 
@@ -3277,15 +5174,21 @@ async function saveSettings() {
     thinkingLevel: normalizeThinkingLevel(els.settingsThinkingLevelInput.value),
     compatibilityPreset: normalizeCompatibilityPreset(els.compatibilityPresetInput?.value),
     maxConcurrency: normalizeMaxConcurrency(els.maxConcurrencyInput?.value, state.settings.maxConcurrency),
+    quota: collectQuotaSettingsFromUi(),
     guardrails: {
       mode: normalizeGuardrailsMode(els.guardrailsModeInput?.value)
     },
+    editReview: els.editReviewInput?.value === 'review' ? 'review' : 'auto',
+    sharpMode: els.sharpModeInput?.checked ? 'on' : 'off',
+    smartContext: els.smartContextInput ? els.smartContextInput.checked : true,
+    contextManagement: collectContextManagementFromUi(),
     tools: collectToolSettingsFromUi(),
     compaction: collectCompactionSettingsFromUi()
   };
 
   try {
     state.settings = await window.yolo.saveSettings(next);
+    syncReviewToggleState();
     if (apiKey) state.settings = await window.yolo.saveApiKey(apiKey);
     if (els.apiKeyInput) els.apiKeyInput.value = '';
     state.concurrency.maxConcurrency = normalizeMaxConcurrency(state.settings.maxConcurrency);
@@ -3345,7 +5248,7 @@ function updateApiKeyUi() {
 
 function autoGrowPrompt() {
   els.promptInput.style.height = 'auto';
-  els.promptInput.style.height = `${Math.min(180, Math.max(42, els.promptInput.scrollHeight))}px`;
+  els.promptInput.style.height = `${Math.min(260, Math.max(92, els.promptInput.scrollHeight))}px`;
   updateReturnToBottomButton();
 }
 
@@ -3517,18 +5420,72 @@ function clearMessages() {
   const welcome = document.createElement('div');
   welcome.className = 'welcome-card';
   welcome.innerHTML = `
-    <div class="welcome-kicker">ready</div>
+    <div class="welcome-kicker">ready when you are</div>
     <h2>New session.</h2>
-    <p>Ask YOLO Auto anything, or choose a folder below when you want it to work on files somewhere on your computer.</p>
+    <p>Ask anything, or pick a folder and let YOLO Auto organize, summarize, build, or fix — every change visible, every change undoable.</p>
     <div class="example-grid">
       <button class="example-prompt">Clean up this folder and group files by type.</button>
       <button class="example-prompt">Summarize the documents here into a short notes file.</button>
       <button class="example-prompt">Rename these photos with dates and make a shareable zip.</button>
     </div>
+    <div class="welcome-skills hidden">
+      <div class="welcome-skills-label">Skills ready</div>
+      <div class="welcome-skills-row"></div>
+    </div>
   `;
   els.messages.appendChild(welcome);
   bindExamplePrompts(welcome);
+  renderWelcomeSkills(welcome);
   scrollToBottom({ force: true });
+}
+
+// Surfaces the most-used enabled skills as one-click starters on the welcome
+// card so discovery doesn't depend on knowing /skill: exists.
+let welcomeSkillsCache = { sessionId: '', skills: [] };
+
+async function renderWelcomeSkills(container = els.messages.querySelector('.welcome-card')) {
+  if (!container || !window.yolo?.listSkills) return;
+  const host = container.querySelector('.welcome-skills');
+  if (!host) return;
+
+  let skills = [];
+  if (welcomeSkillsCache.sessionId === state.activeSessionId) {
+    skills = welcomeSkillsCache.skills;
+  } else {
+    try {
+      const payload = await window.yolo.listSkills(state.activeSessionId);
+      skills = (payload?.skills || []).filter((skill) => skill.enabled !== false);
+      welcomeSkillsCache = { sessionId: state.activeSessionId, skills };
+    } catch {
+      skills = [];
+    }
+  }
+
+  const row = host.querySelector('.welcome-skills-row');
+  if (!row) return;
+  row.innerHTML = '';
+  if (skills.length === 0) {
+    host.classList.add('hidden');
+    return;
+  }
+
+  const top = [...skills]
+    .sort((a, b) => (b.usageCount || 0) - (a.usageCount || 0) || a.name.localeCompare(b.name))
+    .slice(0, 6);
+  for (const skill of top) {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'welcome-skill-chip';
+    chip.textContent = skill.name;
+    chip.title = skill.description || `Run the ${skill.name} skill`;
+    chip.addEventListener('click', () => {
+      setPromptText(`/skill:${skill.name} `);
+      autoGrowPrompt();
+      focusPromptEnd();
+    });
+    row.appendChild(chip);
+  }
+  host.classList.remove('hidden');
 }
 
 function removeWelcome() {
@@ -3712,13 +5669,59 @@ function renderText(text) {
   const codeBlocks = [];
   const withTokens = source.replace(/```([^\n`]*)\n?([\s\S]*?)```/g, (_match, language, code) => {
     const token = `@@CODE_BLOCK_${codeBlocks.length}@@`;
-    const className = language.trim() ? ` class="language-${escapeHtml(language.trim())}"` : '';
-    codeBlocks.push(`<pre><code${className}>${escapeHtml(code.replace(/^\n/, '').replace(/\n$/, ''))}</code></pre>`);
+    const lang = String(language || '').trim().toLowerCase();
+    const body = code.replace(/^\n/, '').replace(/\n$/, '');
+    const langLabel = lang ? escapeHtml(lang) : 'text';
+    codeBlocks.push(
+      `<div class="code-block-wrap"><div class="code-block-header"><span>${langLabel}</span>` +
+      `<button type="button" class="code-copy-btn" data-copy-target>Copy</button></div>` +
+      `<pre><code class="${lang ? `language-${escapeHtml(lang)}` : ''}">${YoloHighlight.highlightCode(body, lang)}</code></pre></div>`
+    );
     return `\n${token}\n`;
   });
 
   return renderMarkdownBlocks(withTokens)
     .replace(/@@CODE_BLOCK_(\d+)@@/g, (_match, index) => codeBlocks[Number(index)] || '');
+}
+
+async function copyTextToClipboard(text) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fall through to execCommand
+  }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.style.position = 'fixed';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand('copy');
+    textarea.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function handleCodeCopyClick(event) {
+  const button = event.target?.closest?.('.code-copy-btn');
+  if (!button) return;
+  const wrap = button.closest('.code-block-wrap');
+  const code = wrap?.querySelector('pre code');
+  if (!code) return;
+  copyTextToClipboard(code.textContent || '').then((ok) => {
+    button.textContent = ok ? 'Copied' : 'Failed';
+    button.classList.toggle('copied', ok);
+    setTimeout(() => {
+      button.textContent = 'Copy';
+      button.classList.remove('copied');
+    }, 1600);
+  });
 }
 
 function renderMarkdownBlocks(markdown) {

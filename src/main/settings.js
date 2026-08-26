@@ -31,7 +31,15 @@ const TOOL_DEFINITIONS = Object.freeze([
   { name: 'web_search', label: 'Web search', group: 'Web', description: 'Search the web for titles, URLs, and snippets.' },
   { name: 'web_fetch', label: 'Web fetch', group: 'Web', description: 'Fetch one URL and return cleaned readable text/markdown.' },
   { name: 'get_web', label: 'Get web compatibility', group: 'Web', description: 'Compatibility wrapper for web_search/web_fetch. Disabled automatically unless both are enabled.' },
-  { name: 'browser', label: 'Browser automation', group: 'Browser', description: 'Open live pages and interact with visible controls.' }
+  { name: 'browser', label: 'Browser automation', group: 'Browser', description: 'Open live pages, interact with visible controls, and take screenshots.' },
+  { name: 'search_symbols', label: 'Symbol search', group: 'Codebase', description: 'Find where functions, classes, and definitions live by name.' },
+  { name: 'git_commit', label: 'Git commits', group: 'Git', description: 'Propose commits; the user confirms before anything is committed.' },
+  { name: 'spawn_agent', label: 'Subagents', group: 'Agents', description: 'Delegate focused tasks to fresh agent sessions (one level deep, max 3 concurrent).' },
+  { name: 'plan_submit', label: 'Plans (submit)', group: 'Agents', description: 'Agent/Plan modes: break work into tracked steps.' },
+  { name: 'plan_update', label: 'Plans (update)', group: 'Agents', description: 'Agent/Plan modes: mark steps active/done/failed.' },
+  { name: 'code_search', label: 'Code search (combo)', group: 'Codebase', description: 'Grep + chunk + pull with context in one call.' },
+  { name: 'read_section', label: 'Read section (combo)', group: 'Codebase', description: 'Read one symbol or line range instead of whole files.' },
+  { name: 'find_and_read', label: 'Find & read (combo)', group: 'Codebase', description: 'Find files by name and read their heads in one call.' }
 ]);
 const TOOL_NAMES = new Set(TOOL_DEFINITIONS.map((tool) => tool.name));
 
@@ -93,6 +101,98 @@ function normalizeTokenSetting(value, fallback) {
   return Math.min(MAX_COMPACTION_TOKENS, Math.max(MIN_COMPACTION_TOKENS, parsed));
 }
 
+// MCP servers are auto-discovered from other apps' configs but strictly
+// opt-in: only entries explicitly enabled here ever connect.
+function normalizeMcpSettings(current = {}, fallback = {}) {
+  const source = current && typeof current === 'object' ? current : {};
+  const fallbackSource = fallback && typeof fallback === 'object' ? fallback : {};
+  const rawEntries = {
+    ...(fallbackSource.entries || {}),
+    ...(source.entries || {})
+  };
+  const entries = {};
+  for (const [rawName, rawEntry] of Object.entries(rawEntries)) {
+    const name = String(rawName || '').trim().slice(0, 128);
+    if (!name) continue;
+    const enabled = rawEntry && typeof rawEntry === 'object'
+      ? rawEntry.enabled === true
+      : rawEntry === true;
+    entries[name] = { enabled };
+  }
+  return { entries };
+}
+
+// Context manager: user-level control over the context window (input
+// budget) and max output tokens, overriding the per-model catalog. 'auto'
+// defers everything to the model catalog.
+const CONTEXT_PRESETS = Object.freeze({ '128k': 131_072, '256k': 262_144 });
+const MIN_CUSTOM_CONTEXT = 16_000;
+const MAX_CUSTOM_CONTEXT = 2_000_000;
+const MIN_CUSTOM_MAX_TOKENS = 1_024;
+const MAX_CUSTOM_MAX_TOKENS = 131_072;
+
+function normalizeContextManagement(current = {}, fallback = {}) {
+  const source = current && typeof current === 'object' ? current : {};
+  const fallbackSource = fallback && typeof fallback === 'object' ? fallback : {};
+  const preset = normalizeContextPreset(source.preset ?? fallbackSource.preset);
+
+  let contextWindow = null;
+  let maxTokens = null;
+
+  if (preset === 'custom') {
+    const customWindow = Number.parseInt(String(source.contextWindow ?? fallbackSource.contextWindow ?? ''), 10);
+    if (Number.isFinite(customWindow)) {
+      contextWindow = Math.min(MAX_CUSTOM_CONTEXT, Math.max(MIN_CUSTOM_CONTEXT, customWindow));
+    }
+  }
+
+  // Output-token control is independent of the window preset.
+  const customTokens = Number.parseInt(String(source.maxTokens ?? fallbackSource.maxTokens ?? ''), 10);
+  if (Number.isFinite(customTokens)) {
+    maxTokens = Math.min(MAX_CUSTOM_MAX_TOKENS, Math.max(MIN_CUSTOM_MAX_TOKENS, customTokens));
+  }
+
+  return { preset, contextWindow, maxTokens };
+}
+
+function normalizeContextPreset(value, fallback = 'auto') {
+  const raw = String(value ?? '').trim().toLowerCase().replace(/\s+/g, '');
+  if (raw === 'auto' || raw === '128k' || raw === '256k' || raw === 'custom') return raw;
+  return CONTEXT_PRESETS[fallback] !== undefined || fallback === 'auto' || fallback === 'custom' ? fallback : 'auto';
+}
+
+function contextWindowForPreset(preset) {
+  return CONTEXT_PRESETS[preset] || null;
+}
+
+// Sharp replies: client-side port of the Qwen-Sharp-Chat-Templates
+// terseness splice (huggingface.co/peculiar-ragdoll/Qwen-Sharp-Chat-Templates)
+// — appended after the base system prompt, never replacing it.
+function normalizeSharpMode(value, fallback = 'off') {
+  const raw = String(value ?? '').trim().toLowerCase();
+  if (['on', 'off', 'sharp', 'true', 'false', '1', '0'].includes(raw)) {
+    return ['on', 'sharp', 'true', '1'].includes(raw) ? 'on' : 'off';
+  }
+  return String(fallback).toLowerCase() === 'on' ? 'on' : 'off';
+}
+
+// Smart context management: adapt the compaction reserve to the session's
+// real per-turn usage so heavy turns never get clipped.
+function normalizeSmartContext(value, fallback = true) {
+  return normalizeBooleanSetting(value, normalizeBooleanSetting(fallback, true));
+}
+
+// Edit review: 'auto' applies file changes immediately (with checkpoints);
+// 'review' pauses each write/edit until the user accepts it.
+function normalizeEditReviewMode(value, fallback = 'auto') {
+  const raw = String(value ?? '').trim().toLowerCase().replace(/[\s_-]+/g, '-');
+  if (['auto', 'review', 'ask', 'manual', 'approve'].includes(raw)) {
+    return raw === 'auto' ? 'auto' : 'review';
+  }
+  const fallbackRaw = String(fallback ?? '').trim().toLowerCase();
+  return fallbackRaw === 'review' ? 'review' : 'auto';
+}
+
 function getDefaultSettings() {
   return {
     apiBaseUrl: process.env.YOLO_AUTO_BASE_URL || process.env.OPENAI_BASE_URL || DEFAULT_API_BASE_URL,
@@ -102,6 +202,14 @@ function getDefaultSettings() {
     compatibilityPreset: normalizeCompatibilityPreset(process.env.YOLO_AUTO_COMPATIBILITY_PRESET || process.env.YOLO_AUTO_MODEL_COMPATIBILITY || 'openai'),
     maxConcurrency: normalizeMaxConcurrency(process.env.YOLO_AUTO_MAX_CONCURRENCY, DEFAULT_MAX_CONCURRENCY),
     guardrails: getDefaultGuardrails(),
+    editReview: normalizeEditReviewMode(process.env.YOLO_AUTO_EDIT_REVIEW, 'auto'),
+    sharpMode: normalizeSharpMode(process.env.YOLO_AUTO_SHARP_MODE),
+    smartContext: normalizeSmartContext(process.env.YOLO_AUTO_SMART_CONTEXT),
+    contextManagement: normalizeContextManagement({
+      preset: process.env.YOLO_AUTO_CONTEXT_PRESET,
+      contextWindow: process.env.YOLO_AUTO_CONTEXT_WINDOW,
+      maxTokens: process.env.YOLO_AUTO_MAX_TOKENS
+    }),
     tools: normalizeToolSettings(),
     compaction: normalizeCompactionSettings({
       enabled: process.env.YOLO_AUTO_COMPACTION_ENABLED,
@@ -116,6 +224,7 @@ function getDefaultSettings() {
         extraDirs: []
       }
     },
+    mcp: { entries: {} },
     agents: {
       defaults: {}
     }
@@ -180,6 +289,10 @@ function mergeSettings(defaults, saved = {}) {
     compatibilityPreset: normalizeCompatibilityPreset(source.compatibilityPreset, defaults.compatibilityPreset),
     maxConcurrency: normalizeMaxConcurrency(source.maxConcurrency, defaults.maxConcurrency),
     guardrails: normalizeGuardrails(source.guardrails, defaults.guardrails),
+    editReview: normalizeEditReviewMode(source.editReview, defaults.editReview),
+    sharpMode: normalizeSharpMode(source.sharpMode, defaults.sharpMode),
+    smartContext: normalizeSmartContext(source.smartContext, defaults.smartContext),
+    contextManagement: normalizeContextManagement(source.contextManagement, defaults.contextManagement),
     tools: normalizeToolSettings(source.tools, defaults.tools),
     compaction: normalizeCompactionSettings(source.compaction, defaults.compaction),
     skills: {
@@ -194,6 +307,7 @@ function mergeSettings(defaults, saved = {}) {
         ...(source.skills?.load || {})
       }
     },
+    mcp: normalizeMcpSettings(source.mcp, defaults.mcp),
     agents: {
       ...defaults.agents,
       ...(source.agents || {}),
@@ -337,6 +451,12 @@ module.exports = {
   normalizeModelId,
   normalizeCompactionSettings,
   normalizeGuardrails,
+  normalizeContextManagement,
+  contextWindowForPreset,
+  normalizeSharpMode,
+  normalizeSmartContext,
+  normalizeEditReviewMode,
+  normalizeMcpSettings,
   normalizeToolSettings,
   isKnownToolName,
   TOOL_DEFINITIONS,

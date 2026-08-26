@@ -28,3 +28,7 @@ builder-debug.yml
 # Generated icon assets
 *.ico
 *.icns
+
+# Local agent-tool knowledge graph (regenerate with: graphify update .)
+graphify-out/
+.dual-graph/
